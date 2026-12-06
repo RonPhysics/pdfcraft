@@ -29,6 +29,10 @@ pub(crate) const QUIT: &str = "app.quit";
 pub(crate) const NO_RECENT: &str = "file.no_recent";
 /// An open document in the Window menu, `{"index": n}` in the tab strip.
 pub(crate) const DOCUMENT: &str = "window.document";
+/// Move the active tab into a new peer window.
+pub(crate) const MOVE_TAB_TO_NEW_WINDOW: &str = "window.move_tab_to_new_window";
+/// Merge all open peer windows back into the focused window.
+pub(crate) const MERGE_ALL_WINDOWS: &str = "window.merge_all_windows";
 /// A side panel, `{"panel": name}` ([`PANELS`]).
 pub(crate) const PANEL: &str = "view.panel";
 const ACTUAL_SIZE: &str = "view.zoom.actual_size";
@@ -50,6 +54,8 @@ pub(crate) const EXTRA: &[(&str, &str, Option<Shortcut>)] = &[
     (SELECT_ALL, "Select all", Some(crate::commands::SELECT_ALL)),
     (NO_RECENT, "No recent files", None),
     (FIT_HEIGHT, "Fit to height", None),
+    (MOVE_TAB_TO_NEW_WINDOW, "Move tab to new window", None),
+    (MERGE_ALL_WINDOWS, "Merge all windows", None),
 ];
 
 /// View ▸ Side panels: the panel, its id in [`PANEL`] commands and its English label.
@@ -217,7 +223,7 @@ const SIGN: &[&str] = &[
     "sign.validate",
     "sign.panel",
 ];
-const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab"];
+const WINDOW: &[&str] = &["view.next_tab", "view.previous_tab", SEP, MOVE_TAB_TO_NEW_WINDOW, MERGE_ALL_WINDOWS];
 const HELP: &[&str] =
     &["help.shortcuts", SEP, "help.app_page", "help.github", "help.website", "help.discord", SEP, "help.check_updates", SEP, "help.about"];
 

@@ -236,6 +236,7 @@ impl PdfCraftApp {
             return;
         }
         let active = self.active_key();
+        let window = self.views[tab_index].pane.window;
         let place = self.views[tab_index].pane.place;
         self.views[tab_index].pinned = pinned;
         if pinned {
@@ -244,27 +245,27 @@ impl PdfCraftApp {
             if let Some(gid) = prev_group {
                 self.cleanup_empty_group(gid);
             }
-            // Move to end of pinned tabs in this pane
+            // Move to end of pinned tabs in this window and pane
             let target = self
                 .views
                 .iter()
                 .enumerate()
-                .filter(|(i, v)| *i < tab_index && v.pane.place == place && v.pinned)
+                .filter(|(i, v)| *i < tab_index && v.pane.window == window && v.pane.place == place && v.pinned)
                 .map(|(i, _)| i + 1)
                 .max()
-                .or_else(|| self.tabs_in(place).first().copied())
+                .or_else(|| self.tabs_in_window_place(window, place).first().copied())
                 .unwrap_or(0);
             if target < tab_index {
                 let view = self.views.remove(tab_index);
                 self.views.insert(target.min(self.views.len()), view);
             }
         } else {
-            // Move after all pinned tabs in this pane
+            // Move after all pinned tabs in this window and pane
             let after_pinned = self
                 .views
                 .iter()
                 .enumerate()
-                .filter(|(i, v)| *i != tab_index && v.pane.place == place && v.pinned)
+                .filter(|(i, v)| *i != tab_index && v.pane.window == window && v.pane.place == place && v.pinned)
                 .map(|(i, _)| if i > tab_index { i } else { i + 1 })
                 .max()
                 .unwrap_or(0);
@@ -276,36 +277,47 @@ impl PdfCraftApp {
         self.active = active.and_then(|k| self.tab_with_key(k));
     }
 
-    /// Duplicate a tab (creates a second twin view of the document in the same pane).
+    /// Duplicate a tab (creates a second twin view of the document in the same window and pane).
     pub fn duplicate_tab(&mut self, tab_index: usize) {
         let Some(view) = self.views.get(tab_index) else { return };
         let id = view.id;
         let group = view.group;
         let is_pinned = view.pinned;
+        let window = view.pane.window;
         let place = view.pane.place;
         let Some(doc) = self.session.get(id) else { return };
         let mut twin = view.twin(&doc.info);
+        twin.pane.window = window;
         twin.pane.place = place;
         twin.pane.placed = true;
         twin.group = group;
         twin.pinned = false;
+        let twin_key = twin.pane.key;
         let at = if is_pinned {
             // Unpinned duplicate sits at the start of the unpinned section in this pane, preserving the pinned section
-            self.views.iter().enumerate().filter(|(_, v)| v.pane.place == place && v.pinned).map(|(i, _)| i + 1).max().unwrap_or(0)
+            self.views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.pane.window == window && v.pane.place == place && v.pinned)
+                .map(|(i, _)| i + 1)
+                .max()
+                .unwrap_or(0)
         } else {
             (tab_index + 1).min(self.views.len())
         };
         self.views.insert(at, twin);
+        self.tab_windows.set_active_key(window, Some(twin_key));
         self.active = Some(at);
     }
 
-    /// Close all unpinned tabs in the same pane except `keep_index`.
+    /// Close all unpinned tabs in the same window and pane except `keep_index`.
     pub fn close_other_tabs(&mut self, ctx: &egui::Context, keep_index: usize) {
         let Some(view) = self.views.get(keep_index) else { return };
         let keep_key = view.pane.key;
+        let window = view.pane.window;
         let place = view.pane.place;
         let keys: Vec<u64> = self
-            .tabs_in(place)
+            .tabs_in_window_place(window, place)
             .into_iter()
             .filter_map(|i| self.views.get(i))
             .filter(|v| v.pane.key != keep_key && !v.pinned)
@@ -314,10 +326,10 @@ impl PdfCraftApp {
         self.close_tab_keys(ctx, keys);
     }
 
-    /// Close all unpinned tabs to the right of `from_index` in its pane's strip order.
+    /// Close all unpinned tabs to the right of `from_index` in its window and pane's strip order.
     pub fn close_tabs_to_right(&mut self, ctx: &egui::Context, from_index: usize) {
-        let Some(place) = self.views.get(from_index).map(|v| v.pane.place) else { return };
-        let strip_tabs = self.tabs_in(place);
+        let Some((window, place)) = self.views.get(from_index).map(|v| (v.pane.window, v.pane.place)) else { return };
+        let strip_tabs = self.tabs_in_window_place(window, place);
         let Some(pos) = strip_tabs.iter().position(|&i| i == from_index) else { return };
         let keys: Vec<u64> = strip_tabs[pos + 1..].iter().filter_map(|&i| self.views.get(i)).filter(|v| !v.pinned).map(|v| v.pane.key).collect();
         self.close_tab_keys(ctx, keys);

@@ -172,10 +172,59 @@ impl PdfCraftApp {
         false
     }
 
+    /// Closes a single window (`MAIN` or a detached peer window), checking only the documents
+    /// belonging to that window (excluding documents that still have a twin tab in another window).
+    /// When `MAIN` closes while peer windows remain open, `MAIN` hides instead of ending the app.
+    pub(crate) fn request_close_window(&mut self, ctx: &egui::Context, window: crate::TabWindowId) {
+        let tabs = self.tabs_in_window(window);
+        // Hold if any tab in this window is under OCR review.
+        if let Some(ocr_idx) = tabs.iter().copied().find(|&i| self.views.get(i).is_some_and(|v| self.ocr_verify.holds_reading_of(v.id))) {
+            self.focus_tab(ctx, ocr_idx);
+            self.ocr_verify.open = true;
+            self.notify_tr("Accept or reject the OCR review before closing this document");
+            ctx.request_repaint();
+            return;
+        }
+        // Close clean tabs in this window first; collect dirty documents that would lose work.
+        let mut dirty = Vec::new();
+        for &i in tabs.iter().rev() {
+            let Some(id) = self.views.get(i).map(|v| v.id) else { continue };
+            let twin_elsewhere = self.views.iter().enumerate().any(|(k, v)| k != i && v.id == id && v.pane.window != window);
+            let needs_ask = if twin_elsewhere { self.has_unsaved_typing(i) } else { self.has_unsaved_work(i) };
+            if needs_ask {
+                if !dirty.contains(&id) {
+                    dirty.push(id);
+                }
+            } else {
+                self.close_tab(i);
+            }
+        }
+        if dirty.is_empty() {
+            self.tab_windows.closing_window = None;
+            self.close_window_immediately(ctx, window);
+            return;
+        }
+        dirty.reverse();
+        self.tab_windows.closing_window = Some(window);
+        if let Some(&first_doc) = dirty.first()
+            && let Some(idx) = self.views.iter().position(|v| v.id == first_doc && v.pane.window == window)
+        {
+            self.focus_tab(ctx, idx);
+        }
+        self.begin_close(ctx, CloseScope::Close, dirty);
+        ctx.request_repaint();
+    }
+
     /// The window's close, the one exit decision: held while an OCR review is open or a document
     /// has unsaved changes (text typed into a field counts), with the question asked; otherwise
     /// the window closes and nothing is left to recover.
     pub(crate) fn close_requested(&mut self, ctx: &egui::Context) -> CloseDecision {
+        // Closing the root window via its OS close button while peer windows are open closes only
+        // the root window (hiding it once clean) instead of terminating the other open windows.
+        if self.has_peer_windows() && !self.tab_windows.main_hidden && !self.quitting() {
+            self.request_close_window(ctx, crate::TabWindowId::MAIN);
+            return CloseDecision::Hold;
+        }
         if self.hold_for_any_ocr_review() {
             if self.close_guard.as_ref().is_some_and(|g| g.scope() == CloseScope::Quit) {
                 self.close_guard = None;
@@ -351,16 +400,30 @@ impl PdfCraftApp {
     }
 
     /// The guard is done. A finished quit closes the window, which asks `close_requested` again
-    /// and finds nothing left at risk; a quit that ended cancelled or held is called off.
+    /// and finds nothing left at risk; a finished per-window close closes that window; a guard
+    /// that ended cancelled or held is called off.
     fn end_close_guard(&mut self, ctx: &egui::Context, finished: bool) {
         self.close_guard_dialog = None;
+        let closing_window = self.tab_windows.closing_window.take();
         // Keep the completed quit until the window closes: settings still need the session saved
         // before the guard closed its documents.
         if finished && self.close_guard.as_ref().is_some_and(|guard| guard.scope() == CloseScope::Quit) {
             close_root_window(ctx);
             return;
         }
-        let Some(guard) = self.close_guard.take() else { return };
+        let Some(guard) = self.close_guard.take() else {
+            if finished && let Some(window) = closing_window {
+                self.close_window_immediately(ctx, window);
+            }
+            return;
+        };
+        if finished
+            && guard.scope() == CloseScope::Close
+            && let Some(window) = closing_window
+        {
+            self.close_window_immediately(ctx, window);
+            return;
+        }
         if guard.scope() != CloseScope::Quit {
             return;
         }

@@ -59,12 +59,14 @@ mod hotbar;
 mod panels;
 pub mod panes;
 pub mod tab_group;
+pub mod tab_windows;
 pub use print_ui::{
     DefaultPaperSource, Handling as PrintHandling, OptionsSource, PrintDraft, PrinterPapersSource, PrinterSetup, PrinterSource, Spooler,
     TwoSidedSource, Which as PrintWhich, system_printers, system_two_sided,
 };
 pub use redact_ui::{HiddenDraft, RedactPrefs, SearchDraft as RedactSearchDraft, SearchMode as RedactSearchMode};
 pub use tab_group::{TabGroup, TabGroupColor, TabGroupId};
+pub use tab_windows::{MAX_PEER_WINDOWS, TabWindowId};
 pub mod i18n;
 pub mod viewer_prefs;
 // PLAN: the lead adds `mod notices; mod icons; mod brand; mod colour_picker; pub mod fonts;` here, and `pub mod settings;` in app.rs, at combine (L-212).
@@ -214,6 +216,8 @@ struct PendingOpen {
     reopen: bool,
     /// Optional tab group and originating pane to join once the opened tab is created ("New tab in group").
     target_group: Option<(tab_group::TabGroupId, panes::Place)>,
+    /// Window that requested this open, so the tab lands there even if focus changes while loading.
+    target_window: TabWindowId,
 }
 
 /// A named destination being looked up in a document.
@@ -254,6 +258,8 @@ pub struct PdfCraftApp {
     pub(crate) shortcuts: Option<dialogs::shortcuts::ShortcutsSession>,
     /// Split view (`panes`); which pane shows each tab is its view's.
     pub panes: panes::Panes,
+    /// Peer multi-window manager (`tab_windows`): detached document windows and cross-window tab transfers.
+    pub(crate) tab_windows: tab_windows::TabWindows,
     /// Where the side panels are docked, their sizes and which are open. One `Arc` across frames: the dock area keys
     /// what it derives on the workspace's revision, so edits go through `Arc::make_mut`.
     pub dock: std::sync::Arc<craft::behavior::dock::Workspace<side_panels::PanelId>>,

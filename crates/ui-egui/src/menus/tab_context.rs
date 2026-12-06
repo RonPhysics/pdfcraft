@@ -38,6 +38,15 @@ pub(crate) enum Action {
         tab: u64,
         down: bool,
     },
+    /// Detach a tab into its own peer window.
+    MoveToNewWindow(u64),
+    /// Move a tab into an existing peer/main window.
+    MoveToWindow {
+        tab: u64,
+        window: crate::TabWindowId,
+    },
+    /// Merge every open window's tabs into this window.
+    MergeAllWindows(crate::TabWindowId),
 }
 
 /// Reveal a local file without opening it or changing document/Recent state. The file manager call
@@ -129,6 +138,20 @@ impl crate::PdfCraftApp {
                 if let Some(i) = self.tab_with_key(tab) {
                     self.split_tab(ctx, i, down);
                 }
+            }
+            Action::MoveToNewWindow(tab) => {
+                if let Some(i) = self.tab_with_key(tab)
+                    && let Some(source) = self.window_of(i)
+                {
+                    self.queue_detach_tab(tab, None, source);
+                }
+            }
+            Action::MoveToWindow { tab, window } => {
+                let to = self.tabs_in_window_place(window, crate::panes::Place::Main).len();
+                self.queue_move_tab_to_window(tab, window, crate::panes::Place::Main, to);
+            }
+            Action::MergeAllWindows(into) => {
+                self.queue_merge_all_windows(into);
             }
             Action::Reopen => {
                 #[cfg(not(target_arch = "wasm32"))]

@@ -82,7 +82,11 @@ impl PdfCraftApp {
         } else if !on && let Some(tool) = self.full_screen_tool.take() {
             self.quick_tool = tool;
         }
+        let window = self.current_window();
         for view in &mut self.views {
+            if view.pane.window != window {
+                continue;
+            }
             if on {
                 view.enter_full_screen(self.full_screen_fill);
             } else {

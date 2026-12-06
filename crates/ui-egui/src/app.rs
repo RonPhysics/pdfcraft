@@ -286,6 +286,7 @@ impl PdfCraftApp {
             preferences: None,
             shortcuts: None,
             panes: Default::default(),
+            tab_windows: Default::default(),
             dock: std::sync::Arc::new(side_panels::default_workspace(craft::behavior::DockSide::End)),
             dock_specs: Default::default(),
             dock_shown: Default::default(),
@@ -838,6 +839,7 @@ impl PdfCraftApp {
     fn logic_unguarded(&mut self, ctx: &egui::Context) {
         #[cfg(test)]
         self.injected_panic(crate::frame_guard::FramePart::Logic);
+        self.record_focused_window_state();
         // Files the operating system asked to open reach the intake before this frame opens it.
         if let Some(poll) = &self.os_events {
             poll();
@@ -894,7 +896,7 @@ impl PdfCraftApp {
         self.poll_print();
         // Scrolling and group-drag previews are transient: never resume after changing tabs,
         // opening a modal/palette, or returning to a window that lost focus.
-        let blocked = self.modal_open() || self.palette_open || !ctx.input(|i| i.focused);
+        let blocked = self.modal_open() || self.palette_open || !self.any_window_focused(ctx);
         for (index, view) in self.views.iter_mut().enumerate() {
             let shut = blocked || self.active != Some(index);
             view.session.objects.set_input_blocked(shut);
@@ -927,7 +929,9 @@ impl PdfCraftApp {
         }
         self.reopen_returned_rename(ctx);
         self.settle_presign(ctx);
-        self.sync_titles(ctx);
+        if !self.tab_windows.main_hidden && self.tab_windows.focused.is_main() {
+            self.sync_titles(ctx);
+        }
     }
 
     fn ui_unguarded(&mut self, ui: &mut egui::Ui) {
@@ -952,26 +956,35 @@ impl PdfCraftApp {
         let highlight = self.active.and_then(|i| self.views.get(i)).map_or(self.highlight_fields, |v| v.session.highlight_fields);
         self.session.set_field_highlight(highlight);
         panes::frame(self, &ctx);
-        self.sync_titles(&ctx);
-        // The accessible window takes the same name, so a screen reader (AT-SPI on Linux, UIA on
-        // Windows) can tell it apart (#4614). egui builds the root node afresh every pass.
-        ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| root.set_label(self.window_title.as_str()));
-        // PLAN: assumed chrome::shell(&mut PdfCraftApp, &mut egui::Ui), the AppShell pass: menu bar, tab strip, mode bar, window edges and captions (pdf-chrome-w10).
-        // The shell's body is the dock, whose document panel draws the page area or what takes its place
-        // (`side_panels::document_view`).
-        chrome::shell(self, ui);
-        // The keys the app reads itself, once the shell's pass has fired the commands and the tool host has taken
-        // its tools' keys; leaving full screen is followed in this same pass.
-        self.shortcuts(&ctx);
-        self.follow_screen_mode();
-        if !self.full_screen_document() && !self.ocr_verify.open {
-            // FitWindow and CenterWindow, once the document just opened is laid out.
-            self.window_preferences_frame(&ctx);
-            self.process_pending_edits(&ctx);
+        self.begin_main_window_pass();
+        if !self.tab_windows.main_hidden {
+            self.sync_titles(&ctx);
+            // The accessible window takes the same name, so a screen reader (AT-SPI on Linux, UIA on
+            // Windows) can tell it apart (#4614). egui builds the root node afresh every pass.
+            ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| root.set_label(self.window_title.as_str()));
+            // PLAN: assumed chrome::shell(&mut PdfCraftApp, &mut egui::Ui), the AppShell pass: menu bar, tab strip, mode bar, window edges and captions (pdf-chrome-w10).
+            // The shell's body is the dock, whose document panel draws the page area or what takes its place
+            // (`side_panels::document_view`).
+            chrome::shell(self, ui);
+            // The keys the app reads itself, once the shell's pass has fired the commands and the tool host has taken
+            // its tools' keys; leaving full screen is followed in this same pass.
+            if self.tab_windows.focused.is_main() {
+                self.shortcuts(&ctx);
+            }
+            self.follow_screen_mode();
+            if !self.full_screen_document() && !self.ocr_verify.open {
+                // FitWindow and CenterWindow, once the document just opened is laid out.
+                self.window_preferences_frame(&ctx);
+                self.process_pending_edits(&ctx);
+            }
+            // Dialogs and notices show in full screen too: a refused field value or a failed save must be seen.
+            if self.tab_windows.focused.is_main() {
+                dialogs::show(self, ui);
+                crate::notices::show(self, ui);
+            }
         }
-        // Dialogs and notices show in full screen too: a refused field value or a failed save must be seen.
-        dialogs::show(self, ui);
-        crate::notices::show(self, ui);
+        self.end_main_window_pass(&ctx);
+        self.show_peer_windows(ui);
         // A notice or progress change made after the notices' turn (a finished job's result) is posted next pass: ask for it.
         if !self.posted_notices.is_empty() || !self.progress_requests.is_empty() {
             ctx.request_repaint();
