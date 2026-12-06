@@ -1,0 +1,66 @@
+name: Build Windows Test EXE (Temporary)
+
+on:
+  push:
+    branches: [test/windows-exe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-exe:
+    name: Build portable pdfcraft.exe (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      PDFCRAFT_REQUIRE_WINRES: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out craft-fonts
+        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+
+      - name: Check out craft-i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-test-exe
+
+      - name: Build pdfcraft.exe
+        shell: pwsh
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p pdfcraft
+
+      - name: Stage portable test folder
+        shell: pwsh
+        run: |
+          $stage = "dist/pdfcraft-multi-window-test"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/pdfcraft.exe" $stage
+          Copy-Item "packaging/windows/portable.txt" $stage
+
+      - name: Upload portable Windows test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-windows-x64-multi-window-test
+          path: dist/pdfcraft-multi-window-test
+          retention-days: 14
+          if-no-files-found: error
