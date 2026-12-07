@@ -176,6 +176,13 @@ impl PdfCraftApp {
     /// belonging to that window (excluding documents that still have a twin tab in another window).
     /// When `MAIN` closes while peer windows remain open, `MAIN` hides instead of ending the app.
     pub(crate) fn request_close_window(&mut self, ctx: &egui::Context, window: crate::TabWindowId) {
+        // Closing the last remaining window quits the app: go through `request_quit` so open tabs
+        // stay in `self.views` (and `session_keeper` snapshots them on dirty prompts) until
+        // `eframe::App::save` writes `last_session`.
+        if self.window_count() <= 1 {
+            self.request_quit(ctx);
+            return;
+        }
         let tabs = self.tabs_in_window(window);
         // Hold if any tab in this window is under OCR review.
         if let Some(ocr_idx) = tabs.iter().copied().find(|&i| self.views.get(i).is_some_and(|v| self.ocr_verify.holds_reading_of(v.id))) {

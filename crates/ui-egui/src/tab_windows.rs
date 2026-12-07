@@ -1452,4 +1452,41 @@ mod tests {
         assert_eq!(app.window_count(), 1);
         assert_eq!(tab_names(&app, TabWindowId::MAIN), vec!["a.pdf", "b.pdf", "c.pdf"]);
     }
+
+    #[test]
+    fn closing_last_window_preserves_open_session_for_reopen() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        let ctx = egui::Context::default();
+        app.reopen_last_session = true;
+        app.open_bytes(&ctx, "a.pdf", Some("/tmp/a.pdf".into()), FIXTURE.to_vec()).unwrap();
+        app.open_bytes(&ctx, "b.pdf", Some("/tmp/b.pdf".into()), FIXTURE.to_vec()).unwrap();
+        assert_eq!(app.window_count(), 1);
+
+        // Closing the sole MAIN window via the integrated title-bar close button must keep its
+        // open tabs intact until save() snapshots `last_session`.
+        app.request_close_window(&ctx, TabWindowId::MAIN);
+        let saved = app.session_to_save();
+        assert_eq!(saved.documents.len(), 2, "last window close must preserve open documents for session restore");
+        assert!(saved.documents.iter().any(|d| d.path.ends_with("a.pdf")));
+        assert!(saved.documents.iter().any(|d| d.path.ends_with("b.pdf")));
+
+        // Same when MAIN was hidden and only a peer window remains open.
+        let mut app2 = PdfCraftApp::for_unit_tests();
+        app2.reopen_last_session = true;
+        app2.open_bytes(&ctx, "a.pdf", Some("/tmp/a.pdf".into()), FIXTURE.to_vec()).unwrap();
+        app2.open_bytes(&ctx, "b.pdf", Some("/tmp/b.pdf".into()), FIXTURE.to_vec()).unwrap();
+        let w2 = app2.detach_tab_to_new_window(&ctx, 1, None).unwrap();
+        app2.open_bytes(&ctx, "c.pdf", Some("/tmp/c.pdf".into()), FIXTURE.to_vec()).unwrap();
+        // Close MAIN first (hides MAIN, leaving w2 as the sole open window with b.pdf and c.pdf).
+        app2.request_close_window(&ctx, TabWindowId::MAIN);
+        assert_eq!(app2.window_count(), 1);
+        assert_eq!(app2.open_window_ids(), vec![w2]);
+
+        // Closing the sole remaining peer window preserves b.pdf and c.pdf for session restore.
+        app2.request_close_window(&ctx, w2);
+        let saved2 = app2.session_to_save();
+        assert_eq!(saved2.documents.len(), 2);
+        assert!(saved2.documents.iter().any(|d| d.path.ends_with("b.pdf")));
+        assert!(saved2.documents.iter().any(|d| d.path.ends_with("c.pdf")));
+    }
 }
