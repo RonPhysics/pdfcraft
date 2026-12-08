@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft::behavior::dock::Workspace;
+use craft::host::target::WindowState;
 use craft::ui::contract::{Props as _, ShowContainer as _, SizeLimits, Tracked};
 use craft::ui::docking::PanelKey;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
@@ -26,7 +27,7 @@ use crate::side_panels::{self, DockSpecs, PanelId};
 /// Maximum number of detached peer windows allowed alongside the root window.
 pub const MAX_PEER_WINDOWS: usize = 16;
 
-/// Default size for a newly detached window when the source window's size is unknown.
+/// Default size for a newly detached window when the source window's size is unknown or maximized.
 const DEFAULT_DETACHED_SIZE: Vec2 = Vec2::new(1100.0, 800.0);
 
 /// Offset from the top-left of a detached window so the pointer lands over its tab strip.
@@ -82,7 +83,12 @@ pub(crate) struct PeerWindow {
     pub(crate) screen_mode_before_full_screen: ScreenMode,
     /// Last OS window title sent for this window.
     pub(crate) title: String,
-    /// Outer desktop rect in points; seeded at tear-off and kept in sync with OS moves/resizes.
+    /// Initial outer desktop rect passed to `DocumentWindow::first_placed` only until the OS
+    /// viewport opens and reports its geometry. Cleared thereafter so OS moves, resizes,
+    /// maximizes and restores are never overridden by `keep_placed`.
+    pub(crate) initial_rect: Option<Rect>,
+    /// Last known normal (non-maximized/minimized/fullscreen) outer desktop rect in points,
+    /// used as a fallback reference when cascading a further detached window.
     pub(crate) rect: Option<Rect>,
     /// OS viewport id reported while this window renders.
     pub(crate) viewport_id: Option<ViewportId>,
@@ -107,6 +113,7 @@ impl PeerWindow {
             screen_mode: ScreenMode::Standard,
             screen_mode_before_full_screen: ScreenMode::Standard,
             title,
+            initial_rect: rect,
             rect,
             viewport_id: None,
             strip_rect: None,
@@ -403,16 +410,23 @@ impl PdfCraftApp {
     fn detached_window_rect(&self, ctx: &egui::Context, source_window: TabWindowId, desktop_pointer: Option<Pos2>) -> Option<Rect> {
         let host = WindowHost::of(ctx);
         let source_facts = self.tab_windows.viewport_of(source_window).and_then(|vp| host.facts(vp));
+        let scale = source_facts.and_then(|f| f.scale).unwrap_or(1.0);
+        let monitors = host.monitors();
+        let probe = desktop_pointer.map(|ptr| Rect::from_min_size(ptr * scale, Vec2::splat(1.0))).or_else(|| {
+            source_facts.map(|f| {
+                let r = f.outer.unwrap_or(f.inner);
+                Rect::from_min_max(r.min * scale, r.max * scale)
+            })
+        });
+        let work_area = probe.and_then(|p| craft::behavior::placement::monitor_of(&monitors, p)).map(|m| m.points_at(scale));
+        let source_size = source_facts.map(|f| f.outer.unwrap_or(f.inner).size());
+        let source_normal = source_facts.is_some_and(|f| f.state == WindowState::Normal);
         let min_size = Vec2::from(crate::MIN_WINDOW_SIZE);
-        let size = source_facts.map(|f| f.outer.unwrap_or(f.inner).size()).unwrap_or(DEFAULT_DETACHED_SIZE).max(min_size);
+        let size = detached_window_size(source_size, source_normal, work_area.map(|a| a.size()), min_size);
 
         if let Some(ptr) = desktop_pointer {
             let mut min = ptr - DETACH_POINTER_OFFSET;
-            let monitors = host.monitors();
-            let scale = source_facts.and_then(|f| f.scale).unwrap_or(1.0);
-            let probe = Rect::from_min_size(ptr * scale, Vec2::splat(1.0));
-            if let Some(monitor) = craft::behavior::placement::monitor_of(&monitors, probe) {
-                let area = monitor.points_at(scale);
+            if let Some(area) = work_area {
                 let max_x = (area.right() - size.x).max(area.left());
                 let max_y = (area.bottom() - size.y).max(area.top());
                 min.x = min.x.clamp(area.left(), max_x);
@@ -421,9 +435,11 @@ impl PdfCraftApp {
             return Some(Rect::from_min_size(min, size));
         }
 
-        let previous = source_facts.map(|f| f.outer.unwrap_or(f.inner)).or_else(|| self.tab_windows.peer(source_window).and_then(|p| p.rect))?;
-        let scale = source_facts.and_then(|f| f.scale).unwrap_or(1.0);
-        let monitors = host.monitors();
+        let previous = source_facts
+            .filter(|f| f.state == WindowState::Normal)
+            .map(|f| f.outer.unwrap_or(f.inner))
+            .or_else(|| self.tab_windows.peer(source_window).and_then(|p| p.rect))
+            .or_else(|| source_facts.map(|f| f.outer.unwrap_or(f.inner)))?;
         Some(DocumentWindow::cascade_in(previous, size, &monitors, scale, 32.0))
     }
 
@@ -967,7 +983,7 @@ impl PdfCraftApp {
     fn swap_in_peer_id(&mut self, win_id: TabWindowId) -> Option<(SavedMainUi, Option<Rect>, bool)> {
         let peer = self.tab_windows.peer_mut(win_id)?;
         let active_key = peer.active_key;
-        let rect = peer.rect;
+        let initial_rect = peer.initial_rect;
         let raise = std::mem::take(&mut peer.raise);
         let split = peer.split;
         let focus = peer.focus;
@@ -991,7 +1007,7 @@ impl PdfCraftApp {
         };
         self.tab_windows.drawing = win_id;
         self.active = active_key.and_then(|k| self.tab_with_key(k)).filter(|&i| self.window_of(i) == Some(win_id));
-        Some((saved, rect, raise))
+        Some((saved, initial_rect, raise))
     }
 
     fn swap_out_peer_id(&mut self, win_id: TabWindowId, saved: SavedMainUi, viewport_seen: Option<ViewportId>, ctx: &egui::Context) {
@@ -1020,7 +1036,12 @@ impl PdfCraftApp {
             if let Some(vp) = viewport_seen {
                 peer.viewport_id = Some(vp);
                 if let Some(facts) = WindowHost::of(ctx).facts(vp) {
-                    peer.rect = Some(facts.outer.unwrap_or(facts.inner));
+                    // Once the OS viewport has opened and reported its geometry, stop passing
+                    // `first_placed` so OS moves, resizes, maximizes and restores are never overridden.
+                    peer.initial_rect = None;
+                    if facts.state == WindowState::Normal {
+                        peer.rect = Some(facts.outer.unwrap_or(facts.inner));
+                    }
                 }
             }
         }
@@ -1134,6 +1155,30 @@ impl PdfCraftApp {
             self.tab_windows.deferred_pointer_gone = true;
         }
     }
+}
+
+/// Chooses the initial normal size for a newly detached window.
+///
+/// When the source window is maximized or full screen, avoids copying its full-screen dimensions
+/// so the detached window opens visibly un-maximized and Maximize/Restore remain clearly distinct.
+fn detached_window_size(source_size: Option<Vec2>, source_normal: bool, work_size: Option<Vec2>, min_size: Vec2) -> Vec2 {
+    let mut size = if source_normal { source_size.unwrap_or(DEFAULT_DETACHED_SIZE) } else { DEFAULT_DETACHED_SIZE };
+    if let Some(work) = work_size
+        && work.x > 0.0
+        && work.y > 0.0
+    {
+        if size.x >= work.x {
+            size.x = (work.x * 0.9).floor();
+        }
+        if size.y >= work.y {
+            size.y = (work.y * 0.9).floor();
+        }
+        let floor = min_size.min(work);
+        size = size.clamp(floor, work);
+    } else {
+        size = size.max(min_size);
+    }
+    size
 }
 
 #[cfg(test)]
@@ -1488,5 +1533,66 @@ mod tests {
         assert_eq!(saved2.documents.len(), 2);
         assert!(saved2.documents.iter().any(|d| d.path.ends_with("b.pdf")));
         assert!(saved2.documents.iter().any(|d| d.path.ends_with("c.pdf")));
+    }
+
+    #[test]
+    fn detached_window_size_avoids_full_screen_dimensions_from_maximized_source() {
+        let min = Vec2::from(crate::MIN_WINDOW_SIZE);
+        let work = Vec2::new(1920.0, 1032.0);
+        // Maximized source window must not spawn a full-screen "normal" detached window.
+        let from_max = detached_window_size(Some(Vec2::new(1920.0, 1032.0)), false, Some(work), min);
+        assert_eq!(from_max, DEFAULT_DETACHED_SIZE);
+        assert!(from_max.x < work.x && from_max.y < work.y);
+
+        // Normal source window smaller than the monitor work area keeps its size.
+        let from_normal = detached_window_size(Some(Vec2::new(1300.0, 860.0)), true, Some(work), min);
+        assert_eq!(from_normal, Vec2::new(1300.0, 860.0));
+
+        // On a smaller laptop monitor where DEFAULT_DETACHED_SIZE exceeds work height, shrink
+        // overflowing axes to 90% so Maximize and Restore stay visibly distinct.
+        let laptop = Vec2::new(1366.0, 720.0);
+        let on_laptop = detached_window_size(Some(laptop), false, Some(laptop), min);
+        assert_eq!(on_laptop, Vec2::new(1100.0, 648.0));
+        assert!(on_laptop.x < laptop.x && on_laptop.y < laptop.y);
+    }
+
+    #[test]
+    fn peer_window_clears_initial_placement_once_opened() {
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
+            PdfCraftApp::install_runtime(&cc.egui_ctx);
+            let mut app = PdfCraftApp::for_unit_tests();
+            app.open_bytes(&cc.egui_ctx, "first.pdf", None, FIXTURE.to_vec()).unwrap();
+            app.open_bytes(&cc.egui_ctx, "second.pdf", None, FIXTURE.to_vec()).unwrap();
+            let _ = app.detach_tab_to_new_window(&cc.egui_ctx, 1, Some(Pos2::new(300.0, 120.0))).unwrap();
+            app
+        });
+        assert!(h.state().tab_windows.peers[0].initial_rect.is_some(), "initial_rect seeds opening placement");
+        let normal_outer = Rect::from_min_size(Pos2::new(160.0, 102.0), Vec2::new(1100.0, 800.0));
+        {
+            let vp = h.input_mut().viewports.entry(ViewportId::ROOT).or_default();
+            vp.inner_rect = Some(normal_outer);
+            vp.outer_rect = Some(normal_outer);
+            vp.maximized = Some(false);
+        }
+        h.run_steps(2);
+        let peer = &h.state().tab_windows.peers[0];
+        assert!(
+            peer.initial_rect.is_none(),
+            "once the viewport reports its geometry, initial_rect must clear so first_placed never overrides Maximize/Restore/resize"
+        );
+        assert_eq!(peer.rect, Some(normal_outer));
+
+        // Maximizing the window must not overwrite the cached normal rect or re-arm initial_rect.
+        let max_outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1032.0));
+        {
+            let vp = h.input_mut().viewports.entry(ViewportId::ROOT).or_default();
+            vp.inner_rect = Some(max_outer);
+            vp.outer_rect = Some(max_outer);
+            vp.maximized = Some(true);
+        }
+        h.run_steps(2);
+        let peer = &h.state().tab_windows.peers[0];
+        assert!(peer.initial_rect.is_none());
+        assert_eq!(peer.rect, Some(normal_outer), "maximized bounds must not overwrite cached normal rect");
     }
 }
