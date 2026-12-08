@@ -19,22 +19,24 @@
 use std::sync::Weak;
 
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-use winsafe::{HWND, HwndPlace, POINT, SIZE, co};
+use winsafe::{HWND, HwndPlace, POINT, RECT, SIZE, co};
 
-/// A guard that keeps `window` borderless; call it once per frame on the UI thread. `None` when
-/// the window's handle is not a Win32 one.
+/// A guard that keeps `window` borderless and keeps maximized bounds within the monitor work area
+/// (above the taskbar); call it once per frame on the UI thread. `None` when the window's handle is
+/// not a Win32 one.
 pub(super) fn guard(window: &std::sync::Arc<winit::window::Window>) -> Option<Box<dyn FnMut()>> {
     let RawWindowHandle::Win32(raw) = window.window_handle().ok()?.as_raw() else { return None };
     let target = raw.hwnd.get();
     let root: Weak<winit::window::Window> = std::sync::Arc::downgrade(window);
     let guard = move || {
         // The window is gone once the app is closing.
-        if root.upgrade().is_none() {
+        let Some(window) = root.upgrade() else {
             return;
-        }
+        };
+        let fullscreen = window.fullscreen().is_some();
         let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
             if hwnd.ptr() as isize == target {
-                strip(&hwnd);
+                enforce(&hwnd, fullscreen);
             }
             true
         });
@@ -43,21 +45,48 @@ pub(super) fn guard(window: &std::sync::Arc<winit::window::Window>) -> Option<Bo
     Some(Box::new(guard))
 }
 
-/// Removes `WS_CAPTION`/`WS_BORDER` and has Windows recalculate the frame. A no-op once they are
-/// gone, so it is cheap to call every frame.
-fn strip(hwnd: &HWND) {
+/// Removes `WS_CAPTION`/`WS_BORDER` and keeps a maximized (non-fullscreen, non-minimized)
+/// borderless window inside its monitor's work area (`rcWork`), so stripping `WS_CAPTION` does
+/// not make Windows expand a maximized window over the taskbar. A no-op once styles are stripped
+/// and bounds already match `rcWork`, so it is cheap to call every frame.
+fn enforce(hwnd: &HWND, fullscreen: bool) {
     let style = hwnd.style();
     let without = borderless(style);
-    if without.raw() == style.raw() {
-        return;
+    let style_changed = without.raw() != style.raw();
+    if style_changed {
+        hwnd.set_style(without);
     }
-    hwnd.set_style(without);
-    let _ = hwnd.SetWindowPos(
-        HwndPlace::None,
-        POINT::new(),
-        SIZE::new(),
-        co::SWP::FRAMECHANGED | co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
-    );
+    let work_bounds = (!fullscreen && !hwnd.IsIconic() && hwnd.IsZoomed())
+        .then(|| {
+            let monitor = hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST).GetMonitorInfo().ok()?;
+            let current = hwnd.GetWindowRect().ok()?;
+            maximized_work_bounds(current, monitor.rcWork)
+        })
+        .flatten();
+    if let Some((pos, size)) = work_bounds {
+        let _ = hwnd.SetWindowPos(HwndPlace::None, pos, size, co::SWP::NOZORDER | co::SWP::NOACTIVATE | co::SWP::FRAMECHANGED);
+    } else if style_changed {
+        let _ = hwnd.SetWindowPos(
+            HwndPlace::None,
+            POINT::new(),
+            SIZE::new(),
+            co::SWP::FRAMECHANGED | co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+        );
+    }
+}
+
+/// Target position and size to clamp a maximized borderless window from `current` into `work`.
+/// Returns `None` when `work` is empty or `current` already matches `work`.
+fn maximized_work_bounds(current: RECT, work: RECT) -> Option<(POINT, SIZE)> {
+    let width = work.right.saturating_sub(work.left);
+    let height = work.bottom.saturating_sub(work.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if current.left == work.left && current.top == work.top && current.right == work.right && current.bottom == work.bottom {
+        return None;
+    }
+    Some((POINT { x: work.left, y: work.top }, SIZE { cx: width, cy: height }))
 }
 
 /// `style` without the OS title bar and frame (`WS_CAPTION`, which already includes `WS_BORDER`).
@@ -68,8 +97,8 @@ fn borderless(style: co::WS) -> co::WS {
 
 #[cfg(test)]
 mod tests {
-    use super::borderless;
-    use winsafe::co;
+    use super::{borderless, maximized_work_bounds};
+    use winsafe::{RECT, co};
 
     #[test]
     fn the_borderless_style_drops_the_caption_and_border_only() {
@@ -82,5 +111,19 @@ mod tests {
         assert!(bare.has(co::WS::MAXIMIZEBOX) && bare.has(co::WS::SYSMENU), "window buttons kept");
         // Already borderless: unchanged, so the per-frame call does nothing.
         assert_eq!(bare.raw(), borderless(bare).raw());
+    }
+
+    #[test]
+    fn maximized_borderless_window_is_clamped_to_work_area() {
+        let coords = |current: RECT, work: RECT| maximized_work_bounds(current, work).map(|(p, s)| (p.x, p.y, s.cx, s.cy));
+        let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(coords(monitor, work), Some((0, 0, 1920, 1032)));
+        // Once clamped to `work`, later frames do nothing.
+        assert_eq!(coords(work, work), None);
+        // Secondary monitor with left-side taskbar offset.
+        let secondary_full = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let secondary_work = RECT { left: 1980, top: 0, right: 3840, bottom: 1080 };
+        assert_eq!(coords(secondary_full, secondary_work), Some((1980, 0, 1860, 1080)));
     }
 }
