@@ -897,8 +897,9 @@ impl PdfCraftApp {
         // Scrolling and group-drag previews are transient: never resume after changing tabs,
         // opening a modal/palette, or returning to a window that lost focus.
         let blocked = self.modal_open() || self.palette_open || !self.any_window_focused(ctx);
+        let visible_fronts = self.all_window_front_views();
         for (index, view) in self.views.iter_mut().enumerate() {
-            let shut = blocked || self.active != Some(index);
+            let shut = blocked || !visible_fronts.contains(&index);
             view.session.objects.set_input_blocked(shut);
             if shut {
                 view.left_screen();
