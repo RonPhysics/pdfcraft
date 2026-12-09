@@ -137,7 +137,11 @@ impl PdfCraftApp {
     /// The tab a close question about document `id` is about: the active one when it shows `id`
     /// (in split view two tabs can), else the document's first.
     pub(crate) fn asking_tab(&self, id: DocId) -> Option<usize> {
-        self.active.filter(|&a| self.views.get(a).is_some_and(|v| v.id == id)).or_else(|| self.views.iter().position(|v| v.id == id))
+        let closing = self.tab_windows.closing_window;
+        self.active
+            .filter(|&a| self.views.get(a).is_some_and(|v| v.id == id && closing.is_none_or(|w| v.pane.window == w)))
+            .or_else(|| closing.and_then(|w| self.views.iter().position(|v| v.id == id && v.pane.window == w)))
+            .or_else(|| self.views.iter().position(|v| v.id == id))
     }
 
     /// Starts the unsaved-changes question for `docs` under `scope`. A newer operation replaces

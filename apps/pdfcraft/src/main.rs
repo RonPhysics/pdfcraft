@@ -734,11 +734,10 @@ fn app_creator<'a>(
                     window_placement::save(&window, storage);
                 }
             }));
-            // The undecorated window must stay borderless, or the caption and border the toolkit gives it
-            // offset the drawn content from the pointer on some systems (#8845, #8793).
-            if integrated {
-                app.window_frame = window_frame::guard(window);
-            }
+            // Undecorated windows (main and detached peers) must stay borderless, or the caption and
+            // border the toolkit gives them offset the drawn content from the pointer on some systems
+            // (#8845, #8793). Installed unconditionally and gated per-frame on `Frame::Integrated`.
+            app.window_frame = window_frame::guard(window, integrated);
             set_taskbar_icon(window);
         }
         app.set_startup_update_check(!is_nightly());

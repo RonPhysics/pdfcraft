@@ -94,6 +94,11 @@ impl ObjectSelection {
         self.input_blocked = blocked;
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn is_input_blocked(&self) -> bool {
+        self.input_blocked
+    }
+
     /// Forget the selection.
     pub(crate) fn clear(&mut self) {
         self.page = None;

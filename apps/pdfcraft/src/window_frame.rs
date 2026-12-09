@@ -21,28 +21,63 @@ use std::sync::Weak;
 use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winsafe::{HWND, HwndPlace, POINT, RECT, SIZE, co};
 
-/// A guard that keeps `window` borderless and keeps maximized bounds within the monitor work area
-/// (above the taskbar); call it once per frame on the UI thread. `None` when the window's handle is
-/// not a Win32 one.
-pub(super) fn guard(window: &std::sync::Arc<winit::window::Window>) -> Option<Box<dyn FnMut()>> {
+/// A guard that keeps `window` and any detached peer document windows on the UI thread borderless
+/// and keeps maximized bounds within the monitor work area (above the taskbar); call it once per
+/// frame on the UI thread while the integrated title bar is active. `None` when the window's handle
+/// is not a Win32 one.
+pub(super) fn guard(window: &std::sync::Arc<winit::window::Window>, apply_now: bool) -> Option<Box<dyn FnMut()>> {
     let RawWindowHandle::Win32(raw) = window.window_handle().ok()?.as_raw() else { return None };
     let target = raw.hwnd.get();
     let root: Weak<winit::window::Window> = std::sync::Arc::downgrade(window);
+    let mut root_class = String::from("Window Class");
+    let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
+        if hwnd.ptr() as isize == target
+            && let Ok(name) = hwnd.GetClassName()
+            && !name.is_empty()
+        {
+            root_class = name;
+            return false;
+        }
+        true
+    });
     let guard = move || {
         // The window is gone once the app is closing.
         let Some(window) = root.upgrade() else {
             return;
         };
-        let fullscreen = window.fullscreen().is_some();
+        let root_fullscreen = window.fullscreen().is_some();
         let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
             if hwnd.ptr() as isize == target {
-                enforce(&hwnd, fullscreen);
+                enforce(&hwnd, root_fullscreen);
+            } else if is_peer_document_window(&hwnd, &root_class) {
+                enforce(&hwnd, false);
             }
             true
         });
     };
-    guard();
+    if apply_now {
+        guard();
+    }
     Some(Box::new(guard))
+}
+
+/// Whether `hwnd` is a detached PdfCraft document window (a top-level resizable winit window
+/// sharing `root_class` with a maximize button). Native dialogs use different classes, tool/popup
+/// windows lack `WS_MAXIMIZEBOX`, and fullscreen winit windows clear `WS_OVERLAPPEDWINDOW` (both
+/// `WS_THICKFRAME` and `WS_MAXIMIZEBOX`), so they are skipped automatically.
+fn is_peer_document_window(hwnd: &HWND, root_class: &str) -> bool {
+    if hwnd.GetParent().is_ok() {
+        return false;
+    }
+    if hwnd.GetClassName().ok().as_deref() != Some(root_class) {
+        return false;
+    }
+    is_peer_document_style(hwnd.style())
+}
+
+/// Pure style predicate for [`is_peer_document_window`].
+fn is_peer_document_style(style: co::WS) -> bool {
+    !style.has(co::WS::CHILD) && style.has(co::WS::THICKFRAME) && style.has(co::WS::MAXIMIZEBOX)
 }
 
 /// Removes `WS_CAPTION`/`WS_BORDER` and keeps a maximized (non-fullscreen, non-minimized)
@@ -97,7 +132,7 @@ fn borderless(style: co::WS) -> co::WS {
 
 #[cfg(test)]
 mod tests {
-    use super::{borderless, maximized_work_bounds};
+    use super::{borderless, is_peer_document_style, maximized_work_bounds};
     use winsafe::{RECT, co};
 
     #[test]
@@ -111,6 +146,21 @@ mod tests {
         assert!(bare.has(co::WS::MAXIMIZEBOX) && bare.has(co::WS::SYSMENU), "window buttons kept");
         // Already borderless: unchanged, so the per-frame call does nothing.
         assert_eq!(bare.raw(), borderless(bare).raw());
+    }
+
+    #[test]
+    fn peer_document_style_matches_document_windows_and_skips_popups_and_fullscreen() {
+        let initial_peer = co::WS::CAPTION | co::WS::BORDER | co::WS::SYSMENU | co::WS::THICKFRAME | co::WS::MAXIMIZEBOX | co::WS::MINIMIZEBOX;
+        assert!(is_peer_document_style(initial_peer));
+        assert!(is_peer_document_style(borderless(initial_peer)), "already-stripped peer keeps matching");
+        // Floating tool/palette windows have no maximize button.
+        let tool_palette = co::WS::CAPTION | co::WS::BORDER | co::WS::THICKFRAME;
+        assert!(!is_peer_document_style(tool_palette));
+        // Fullscreen winit windows clear WS_OVERLAPPEDWINDOW (no THICKFRAME or MAXIMIZEBOX).
+        let fullscreen = co::WS::VISIBLE | co::WS::CLIPSIBLINGS;
+        assert!(!is_peer_document_style(fullscreen));
+        // Child windows are never touched.
+        assert!(!is_peer_document_style(initial_peer | co::WS::CHILD));
     }
 
     #[test]

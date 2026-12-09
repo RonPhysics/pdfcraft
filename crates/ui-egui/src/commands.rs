@@ -1110,8 +1110,10 @@ impl PdfCraftApp {
         // The tabs of the strip being worked in: split view's second pane steps through its own.
         let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
         let tabs = self.tabs_in(place);
-        let count = tabs.len() + usize::from(place == crate::panes::Place::Main && self.combine_tab.open);
-        let current = if self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
+        let has_combine = self.current_window().is_main() && place == crate::panes::Place::Main && self.combine_tab.open;
+        let count = tabs.len() + usize::from(has_combine);
+        let current =
+            if has_combine && self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
         let Some(next) = tab_after(current, count, forward) else { return };
         match tabs.get(next) {
             Some(&i) => self.active = Some(i),

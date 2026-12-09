@@ -148,9 +148,9 @@ pub(crate) struct TabWindows {
     pub(crate) closing_window: Option<TabWindowId>,
     /// Deferred operations collected during window UI passes.
     pub(crate) pending_ops: Vec<PendingWindowOp>,
-    /// Whether a same-frame `PointerGone` accompanying a primary release was deferred by one pass
-    /// so `TabStrip::tear_off` still observes the release pointer position.
-    pub(crate) deferred_pointer_gone: bool,
+    /// Whether `ViewportId::ROOT` (`MAIN`) reported OS focus on the previous pass, mirroring
+    /// `DocumentWindow`'s focus-gain detection.
+    main_had_os_focus: bool,
 }
 
 impl Default for TabWindows {
@@ -168,7 +168,7 @@ impl Default for TabWindows {
             open_target: None,
             closing_window: None,
             pending_ops: Vec::new(),
-            deferred_pointer_gone: false,
+            main_had_os_focus: true,
         }
     }
 }
@@ -340,13 +340,26 @@ impl PdfCraftApp {
         self.tab_windows.open_target = Some(window);
     }
 
+    /// Whether any detached peer window currently has OS focus, preferring this pass's live
+    /// `ViewportInfo::focused` over the previous pass's cached `WindowHost::facts`.
+    fn peer_has_os_focus(&self, ctx: &egui::Context) -> bool {
+        let host = WindowHost::of(ctx);
+        ctx.input(|i| {
+            self.tab_windows.peers.iter().any(|peer| {
+                let Some(vp) = peer.viewport_id else {
+                    return false;
+                };
+                i.raw.viewports.get(&vp).and_then(|info| info.focused).or_else(|| host.facts(vp).map(|facts| facts.focused)).unwrap_or(false)
+            })
+        })
+    }
+
     /// Whether any open application window currently has OS focus.
     pub(crate) fn any_window_focused(&self, ctx: &egui::Context) -> bool {
         if !self.tab_windows.main_hidden && ctx.input(|i| i.focused) {
             return true;
         }
-        let host = WindowHost::of(ctx);
-        self.tab_windows.peers.iter().any(|peer| peer.viewport_id.and_then(|vp| host.facts(vp)).is_some_and(|facts| facts.focused))
+        self.peer_has_os_focus(ctx)
     }
 
     /// Returns whether the active cross-window pointer during a tab drag is currently hovering
@@ -874,8 +887,9 @@ impl PdfCraftApp {
             self.tab_windows.raise_main = false;
             let _ = WindowHost::of(ctx).act(ViewportId::ROOT, WindowAction::Focus);
         }
-        let main_activated = ctx.input(|i| {
-            i.focused
+        let (main_os_focused, main_activated) = ctx.input(|i| {
+            let os_focused = i.focused && i.raw.viewports.get(&ViewportId::ROOT).and_then(|v| v.focused).unwrap_or(true);
+            let activated = os_focused
                 && (i.pointer.any_pressed()
                     || i.events.iter().any(|e| {
                         matches!(
@@ -885,17 +899,13 @@ impl PdfCraftApp {
                                 | egui::Event::Text(_)
                                 | egui::Event::MouseWheel { .. }
                         )
-                    }))
+                    }));
+            (os_focused, activated)
         });
-        if main_activated && !self.tab_windows.main_hidden {
+        let main_focus_gained = main_os_focused && !std::mem::replace(&mut self.tab_windows.main_had_os_focus, main_os_focused);
+        if (main_activated || main_focus_gained) && !self.tab_windows.main_hidden && !self.peer_has_os_focus(ctx) {
             // Focus switches back to MAIN when the user focuses or actively interacts with it.
-            let peer_focused = {
-                let host = WindowHost::of(ctx);
-                self.tab_windows.peers.iter().any(|p| p.viewport_id.and_then(|vp| host.facts(vp)).is_some_and(|f| f.focused))
-            };
-            if !peer_focused {
-                self.tab_windows.focused = TabWindowId::MAIN;
-            }
+            self.tab_windows.focused = TabWindowId::MAIN;
         }
     }
 
@@ -936,27 +946,42 @@ impl PdfCraftApp {
 
         let shown = window.show(ui, |ui, _| {
             let ctx = ui.ctx().clone();
-            let vp = WindowHost::of(&ctx).current();
-            viewport_seen = Some(vp);
+            let host = WindowHost::of(&ctx);
+            let vp = host.current();
+            // `DocumentWindow` runs a measuring pass (`is_sizing_pass`) on `ROOT`'s `Ui` before
+            // rendering the peer viewport. Never read `ROOT`'s input or trigger side effects there,
+            // or clicking/focusing `MAIN` would mark the peer as interacted and steal focus back.
+            let real_pass = !ui.is_sizing_pass();
+            let in_own_viewport = vp != ViewportId::ROOT || !host.viewports_available();
+            if real_pass && in_own_viewport {
+                viewport_seen = Some(vp);
+            }
 
             let title = self.compute_window_title(win_id);
             self.window_title.clone_from(&title);
-            ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| root.set_label(title.as_str()));
+            if real_pass && in_own_viewport {
+                ctx.accesskit_node_builder(egui::accesskit_root_id(), |root| root.set_label(title.as_str()));
+            }
 
             crate::chrome::shell(self, ui);
 
-            if ctx.input(|i| {
-                i.pointer.any_pressed()
-                    || i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::WindowFocused(true)
-                                | egui::Event::Key { pressed: true, .. }
-                                | egui::Event::Text(_)
-                                | egui::Event::MouseWheel { .. }
-                        )
-                    })
-            }) {
+            if !real_pass || !in_own_viewport {
+                return;
+            }
+            if vp != ViewportId::ROOT
+                && ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        || i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::WindowFocused(true)
+                                    | egui::Event::Key { pressed: true, .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::MouseWheel { .. }
+                            )
+                        })
+                })
+            {
                 interacted = true;
             }
             if self.tab_windows.focused == win_id {
@@ -980,11 +1005,59 @@ impl PdfCraftApp {
         }
     }
 
+    /// Runs `f` with the currently focused window's per-window UI state (`split`, `focus`, `dock`,
+    /// `screen_mode`, `window_title`, `active`, `drawing`) swapped into `self`, then writes any
+    /// changes back to that window and restores `MAIN`'s fields.
+    ///
+    /// Used when dispatching commands and computing command states in `prepare_raw_input` so
+    /// window-scoped commands (Full Screen, Split View, Side Panel, Tools Pane, `Ctrl+Tab`, etc.)
+    /// act on the focused peer window instead of `MAIN`.
+    pub(crate) fn with_focused_window_state<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let win_id = self.tab_windows.focused;
+        if win_id.is_main() || !self.tab_windows.is_open(win_id) {
+            return f(self);
+        }
+        let Some((saved, _, _)) = self.swap_in_peer_state(win_id, false) else {
+            return f(self);
+        };
+        let result = f(self);
+        let stayed_focused = self.tab_windows.focused == win_id;
+        let updated_active = self.active.filter(|&i| self.window_of(i) == Some(win_id)).and_then(|i| self.views.get(i)).map(|v| v.pane.key);
+        let split = std::mem::replace(&mut self.panes.split, saved.split);
+        let focus = std::mem::replace(&mut self.panes.focus, saved.focus);
+        let dock = std::mem::replace(&mut self.dock, saved.dock);
+        let dock_specs = std::mem::replace(&mut self.dock_specs, saved.dock_specs);
+        let dock_shown = std::mem::replace(&mut self.dock_shown, saved.dock_shown);
+        let screen_mode = std::mem::replace(&mut self.screen_mode, saved.screen_mode);
+        let screen_mode_before_full_screen = std::mem::replace(&mut self.screen_mode_before_full_screen, saved.screen_mode_before_full_screen);
+        let title = std::mem::replace(&mut self.window_title, saved.window_title);
+
+        if let Some(peer) = self.tab_windows.peer_mut(win_id) {
+            if stayed_focused {
+                peer.active_key = updated_active;
+            }
+            peer.split = split;
+            peer.focus = focus;
+            peer.dock = dock;
+            peer.dock_specs = dock_specs;
+            peer.dock_shown = dock_shown;
+            peer.screen_mode = screen_mode;
+            peer.screen_mode_before_full_screen = screen_mode_before_full_screen;
+            peer.title = title;
+        }
+        self.restore_focused_window_state();
+        result
+    }
+
     fn swap_in_peer_id(&mut self, win_id: TabWindowId) -> Option<(SavedMainUi, Option<Rect>, bool)> {
+        self.swap_in_peer_state(win_id, true)
+    }
+
+    fn swap_in_peer_state(&mut self, win_id: TabWindowId, take_raise: bool) -> Option<(SavedMainUi, Option<Rect>, bool)> {
         let peer = self.tab_windows.peer_mut(win_id)?;
         let active_key = peer.active_key;
         let initial_rect = peer.initial_rect;
-        let raise = std::mem::take(&mut peer.raise);
+        let raise = if take_raise { std::mem::take(&mut peer.raise) } else { false };
         let split = peer.split;
         let focus = peer.focus;
         let dock = Arc::clone(&peer.dock);
@@ -1136,24 +1209,51 @@ impl PdfCraftApp {
             .max_by_key(|(i, v)| (v.pane.shown_seq, std::cmp::Reverse(*i)))
             .map(|(i, _)| i)
     }
+}
 
-    /// Ensures same-frame `PointerGone` accompanying a primary button release does not clear
-    /// `latest_pos()` before `TabStrip::tear_off` reads the drop coordinates.
-    pub(crate) fn preserve_release_pointer_on_gone(&mut self, raw: &mut egui::RawInput) {
-        let has_pointer_move = raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
-        if self.tab_windows.deferred_pointer_gone {
-            self.tab_windows.deferred_pointer_gone = false;
-            if !has_pointer_move && !raw.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
-                raw.events.push(egui::Event::PointerGone);
-            }
+/// Per-viewport `egui::Plugin` that defers a same-frame `PointerGone` accompanying a primary
+/// button release by one pass on EVERY viewport (root and detached peer windows alike), so
+/// `TabStrip::tear_off` always observes the release pointer position when tearing tabs out of
+/// any window on Windows.
+#[derive(Default)]
+struct PointerReleasePreserver {
+    deferred: std::collections::HashMap<ViewportId, bool>,
+}
+
+impl egui::Plugin for PointerReleasePreserver {
+    fn debug_name(&self) -> &'static str {
+        "pdfcraft_pointer_release_preserver"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let deferred = self.deferred.entry(input.viewport_id).or_default();
+        preserve_release_pointer_on_gone_in(input, deferred);
+    }
+}
+
+/// Installs [`PointerReleasePreserver`] once per `egui::Context`.
+pub(crate) fn ensure_pointer_release_plugin(ctx: &egui::Context) {
+    if ctx.plugin_opt::<PointerReleasePreserver>().is_none() {
+        ctx.add_plugin(PointerReleasePreserver::default());
+    }
+}
+
+/// Defers a same-frame `PointerGone` accompanying a primary button release by one pass so
+/// `latest_pos()` stays valid while `TabStrip::tear_off` reads the drop coordinates.
+fn preserve_release_pointer_on_gone_in(raw: &mut egui::RawInput, deferred: &mut bool) {
+    let has_pointer_move = raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
+    if *deferred {
+        *deferred = false;
+        if !has_pointer_move && !raw.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
+            raw.events.push(egui::Event::PointerGone);
         }
-        let has_primary_release =
-            raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
-        let has_gone = raw.events.iter().any(|e| matches!(e, egui::Event::PointerGone));
-        if has_primary_release && has_gone {
-            raw.events.retain(|e| !matches!(e, egui::Event::PointerGone));
-            self.tab_windows.deferred_pointer_gone = true;
-        }
+    }
+    let has_primary_release =
+        raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }));
+    let has_gone = raw.events.iter().any(|e| matches!(e, egui::Event::PointerGone));
+    if has_primary_release && has_gone {
+        raw.events.retain(|e| !matches!(e, egui::Event::PointerGone));
+        *deferred = true;
     }
 }
 
@@ -1351,28 +1451,43 @@ mod tests {
     }
 
     #[test]
-    fn pointer_gone_with_primary_release_is_deferred_one_pass() {
-        let mut app = PdfCraftApp::for_unit_tests();
-        let mut release_frame = egui::RawInput {
-            events: vec![
-                egui::Event::PointerButton {
-                    pos: Pos2::new(1500.0, 300.0),
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerGone,
-            ],
-            ..Default::default()
-        };
-        app.preserve_release_pointer_on_gone(&mut release_frame);
-        assert!(!release_frame.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
-        assert!(app.tab_windows.deferred_pointer_gone);
+    fn pointer_gone_with_primary_release_is_deferred_one_pass_per_viewport() {
+        use egui::Plugin as _;
 
-        let mut next_frame = egui::RawInput::default();
-        app.preserve_release_pointer_on_gone(&mut next_frame);
-        assert!(next_frame.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
-        assert!(!app.tab_windows.deferred_pointer_gone);
+        let ctx = egui::Context::default();
+        let mut plugin = PointerReleasePreserver::default();
+        let peer_vp = ViewportId::from_hash_of("peer-test-vp");
+
+        for vp in [ViewportId::ROOT, peer_vp] {
+            let mut release_frame = egui::RawInput {
+                viewport_id: vp,
+                events: vec![
+                    egui::Event::PointerButton {
+                        pos: Pos2::new(1500.0, 300.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerGone,
+                ],
+                ..Default::default()
+            };
+            plugin.input_hook(&ctx, &mut release_frame);
+            assert!(!release_frame.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+            assert_eq!(plugin.deferred.get(&vp).copied(), Some(true));
+        }
+
+        // Next pass on peer viewport replays PointerGone without touching ROOT's deferred flag.
+        let mut peer_next = egui::RawInput { viewport_id: peer_vp, ..Default::default() };
+        plugin.input_hook(&ctx, &mut peer_next);
+        assert!(peer_next.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+        assert_eq!(plugin.deferred.get(&peer_vp).copied(), Some(false));
+        assert_eq!(plugin.deferred.get(&ViewportId::ROOT).copied(), Some(true));
+
+        let mut root_next = egui::RawInput { viewport_id: ViewportId::ROOT, ..Default::default() };
+        plugin.input_hook(&ctx, &mut root_next);
+        assert!(root_next.events.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+        assert_eq!(plugin.deferred.get(&ViewportId::ROOT).copied(), Some(false));
     }
 
     #[test]
@@ -1594,5 +1709,659 @@ mod tests {
         let peer = &h.state().tab_windows.peers[0];
         assert!(peer.initial_rect.is_none());
         assert_eq!(peer.rect, Some(normal_outer), "maximized bounds must not overwrite cached normal rect");
+    }
+
+    struct MultiViewportRig {
+        ctx: egui::Context,
+        app: PdfCraftApp,
+        frame: eframe::Frame,
+    }
+
+    mod multi_vp {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        thread_local! {
+            static CHILD_EVENTS: RefCell<HashMap<ViewportId, Vec<egui::Event>>> = RefCell::new(HashMap::new());
+            static INFOS: RefCell<HashMap<ViewportId, egui::ViewportInfo>> = RefCell::new(HashMap::new());
+            static BUILDERS: RefCell<HashMap<ViewportId, egui::ViewportBuilder>> = RefCell::new(HashMap::new());
+            static CHILDREN: RefCell<Vec<ViewportId>> = const { RefCell::new(Vec::new()) };
+            static COMMANDS: RefCell<Vec<(ViewportId, ViewportCommand)>> = const { RefCell::new(Vec::new()) };
+            static WORK_AREA: RefCell<Rect> = RefCell::new(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1032.0)));
+            static SAVED_NORMAL: RefCell<HashMap<ViewportId, Rect>> = RefCell::new(HashMap::new());
+            static TIME: RefCell<f64> = const { RefCell::new(0.0) };
+        }
+
+        pub fn reset() {
+            CHILD_EVENTS.with(|e| e.borrow_mut().clear());
+            INFOS.with(|i| i.borrow_mut().clear());
+            BUILDERS.with(|b| b.borrow_mut().clear());
+            CHILDREN.with(|c| c.borrow_mut().clear());
+            COMMANDS.with(|c| c.borrow_mut().clear());
+            SAVED_NORMAL.with(|s| s.borrow_mut().clear());
+            TIME.with(|t| *t.borrow_mut() = 0.0);
+        }
+
+        fn current_time() -> f64 {
+            TIME.with(|t| *t.borrow())
+        }
+
+        pub fn set_info(id: ViewportId, info: egui::ViewportInfo) {
+            if info.maximized != Some(true)
+                && let Some(rect) = info.outer_rect.or(info.inner_rect)
+            {
+                SAVED_NORMAL.with(|s| s.borrow_mut().insert(id, rect));
+            }
+            INFOS.with(|i| i.borrow_mut().insert(id, info));
+        }
+
+        pub fn info(id: ViewportId) -> egui::ViewportInfo {
+            INFOS.with(|i| i.borrow().get(&id).cloned().unwrap_or_default())
+        }
+
+        fn apply_cmd(id: ViewportId, cmd: &ViewportCommand) {
+            let work = WORK_AREA.with(|w| *w.borrow());
+            INFOS.with(|infos| {
+                let mut infos = infos.borrow_mut();
+                let entry = infos.entry(id).or_default();
+                match cmd {
+                    ViewportCommand::Maximized(true) => {
+                        if entry.maximized != Some(true)
+                            && let Some(cur) = entry.outer_rect.or(entry.inner_rect)
+                        {
+                            SAVED_NORMAL.with(|s| s.borrow_mut().insert(id, cur));
+                        }
+                        entry.maximized = Some(true);
+                        entry.inner_rect = Some(work);
+                        entry.outer_rect = Some(work);
+                    }
+                    ViewportCommand::Maximized(false) => {
+                        entry.maximized = Some(false);
+                        let restored = SAVED_NORMAL
+                            .with(|s| s.borrow().get(&id).copied())
+                            .unwrap_or_else(|| Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(1100.0, 800.0)));
+                        entry.inner_rect = Some(restored);
+                        entry.outer_rect = Some(restored);
+                    }
+                    ViewportCommand::Minimized(v) => {
+                        entry.minimized = Some(*v);
+                    }
+                    ViewportCommand::OuterPosition(pos) => {
+                        let size = entry.inner_rect.map_or(Vec2::new(1100.0, 800.0), |r| r.size());
+                        let r = Rect::from_min_size(*pos, size);
+                        entry.inner_rect = Some(r);
+                        entry.outer_rect = Some(r);
+                        entry.maximized = Some(false);
+                        SAVED_NORMAL.with(|s| s.borrow_mut().insert(id, r));
+                    }
+                    ViewportCommand::InnerSize(size) => {
+                        let min = entry.outer_rect.or(entry.inner_rect).map_or(Pos2::ZERO, |r| r.min);
+                        let r = Rect::from_min_size(min, *size);
+                        entry.inner_rect = Some(r);
+                        entry.outer_rect = Some(r);
+                        entry.maximized = Some(false);
+                        SAVED_NORMAL.with(|s| s.borrow_mut().insert(id, r));
+                    }
+                    ViewportCommand::Focus => {
+                        for (other, info) in infos.iter_mut() {
+                            info.focused = Some(*other == id);
+                        }
+                    }
+                    ViewportCommand::Title(t) => {
+                        entry.title = Some(t.clone());
+                    }
+                    _ => {}
+                }
+            });
+        }
+
+        pub fn renderer(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
+            let id = viewport.ids.this;
+            let patch_cmds = BUILDERS.with(|builders| {
+                let mut builders = builders.borrow_mut();
+                match builders.get_mut(&id) {
+                    Some(existing) => existing.patch(viewport.builder).0,
+                    None => {
+                        let pos = viewport.builder.position.unwrap_or(Pos2::new(160.0, 102.0));
+                        let size = viewport.builder.inner_size.unwrap_or(Vec2::new(1100.0, 800.0));
+                        let rect = Rect::from_min_size(pos, size);
+                        let info = egui::ViewportInfo {
+                            parent: Some(viewport.ids.parent),
+                            title: viewport.builder.title.clone(),
+                            inner_rect: Some(rect),
+                            outer_rect: Some(rect),
+                            maximized: Some(viewport.builder.maximized.unwrap_or(false)),
+                            minimized: Some(false),
+                            fullscreen: Some(false),
+                            focused: Some(viewport.builder.active.unwrap_or(true)),
+                            native_pixels_per_point: Some(1.0),
+                            ..Default::default()
+                        };
+                        set_info(id, info);
+                        if viewport.builder.active.unwrap_or(true) {
+                            apply_cmd(id, &ViewportCommand::Focus);
+                        }
+                        builders.insert(id, viewport.builder);
+                        Vec::new()
+                    }
+                }
+            });
+            for cmd in patch_cmds {
+                apply_cmd(id, &cmd);
+                COMMANDS.with(|c| c.borrow_mut().push((id, cmd)));
+            }
+
+            CHILDREN.with(|c| {
+                let mut c = c.borrow_mut();
+                if !c.contains(&id) {
+                    c.push(id);
+                }
+            });
+
+            let events = CHILD_EVENTS.with(|e| e.borrow_mut().remove(&id).unwrap_or_default());
+            let my_info = info(id);
+            let size = my_info.inner_rect.map_or(Vec2::new(1100.0, 800.0), |r| r.size());
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                events,
+                time: Some(current_time()),
+                focused: my_info.focused.unwrap_or(true),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            INFOS.with(|infos| {
+                for (vp_id, vp_info) in infos.borrow().iter() {
+                    input.viewports.insert(*vp_id, vp_info.clone());
+                }
+            });
+            let mut cb = viewport.viewport_ui_cb;
+            let mut output = ctx.run_ui(input, |ui| cb(ui));
+            output.textures_delta.clear();
+            for (vp_id, vp_out) in &output.viewport_output {
+                for cmd in &vp_out.commands {
+                    apply_cmd(*vp_id, cmd);
+                    COMMANDS.with(|c| c.borrow_mut().push((*vp_id, cmd.clone())));
+                }
+            }
+        }
+
+        pub fn run_frame(
+            rig: &mut MultiViewportRig,
+            root_events: Vec<egui::Event>,
+            child_events: Vec<(ViewportId, Vec<egui::Event>)>,
+        ) -> Vec<(ViewportId, ViewportCommand)> {
+            use eframe::App as _;
+            TIME.with(|t| *t.borrow_mut() += 0.02);
+            COMMANDS.with(|c| c.borrow_mut().clear());
+            CHILD_EVENTS.with(|e| {
+                let mut e = e.borrow_mut();
+                e.clear();
+                for (id, evs) in child_events {
+                    e.insert(id, evs);
+                }
+            });
+            let root_info = info(ViewportId::ROOT);
+            let root_size = root_info.inner_rect.map_or(Vec2::new(1200.0, 800.0), |r| r.size());
+            let mut input = egui::RawInput {
+                viewport_id: ViewportId::ROOT,
+                events: root_events,
+                time: Some(current_time()),
+                focused: root_info.focused.unwrap_or(true),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, root_size)),
+                ..Default::default()
+            };
+            INFOS.with(|infos| {
+                for (vp_id, vp_info) in infos.borrow().iter() {
+                    input.viewports.insert(*vp_id, vp_info.clone());
+                }
+            });
+            rig.app.raw_input_hook(&rig.ctx, &mut input);
+            rig.app.logic(&rig.ctx, &mut rig.frame);
+            let mut output = rig.ctx.run_ui(input, |ui| rig.app.ui(ui, &mut rig.frame));
+            output.textures_delta.clear();
+            let mut cmds = COMMANDS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            for (vp_id, vp_out) in &output.viewport_output {
+                for cmd in &vp_out.commands {
+                    apply_cmd(*vp_id, cmd);
+                    cmds.push((*vp_id, cmd.clone()));
+                }
+            }
+            cmds
+        }
+    }
+
+    fn build_windows_rig() -> MultiViewportRig {
+        use craft::host::target::{Caps, Os, ShellInfo, WindowChrome, WindowInfo, WindowKind};
+        use craft::ui::InstallSpec;
+        use craft::ui::shell::{Caption, CaptionFamily, Captions, Frame};
+        use craft::window::policy::{Decision, Desktop, DesktopKind};
+        use craft::window::system::NoWindows;
+
+        multi_vp::reset();
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let shell = ShellInfo::default()
+            .os(Os::Windows)
+            .caps(Caps::native(Os::Windows))
+            .window(WindowInfo::new(WindowKind::Main).chrome(WindowChrome::Integrated));
+        let layout = craft::window::Layout { left: vec![], right: vec![Caption::Minimize, Caption::Maximize, Caption::Close] };
+        let frame_dec = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout });
+        let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+        let spec = InstallSpec::new(shell, Arc::new(NoWindows)).frame(Decision { frame: frame_dec, overridden: None, desktop });
+        craft::ui::shell::embed::install(&ctx, spec, &crate::fonts::ui_fonts(crate::i18n::Lang::EN)).unwrap();
+        egui::Context::set_immediate_viewport_renderer(multi_vp::renderer);
+
+        let mut app = PdfCraftApp::for_unit_tests();
+        // Prevent prepare_raw_input from overriding the Windows integrated frame decision on Linux.
+        app.applied_title_bar = Some(app.title_bar_choice);
+
+        let root_normal = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(1200.0, 800.0));
+        multi_vp::set_info(
+            ViewportId::ROOT,
+            egui::ViewportInfo {
+                inner_rect: Some(root_normal),
+                outer_rect: Some(root_normal),
+                maximized: Some(false),
+                minimized: Some(false),
+                fullscreen: Some(false),
+                focused: Some(true),
+                native_pixels_per_point: Some(1.0),
+                ..Default::default()
+            },
+        );
+        MultiViewportRig { ctx, app, frame: eframe::Frame::_new_kittest() }
+    }
+
+    fn click_maximize_sink(rig: &mut MultiViewportRig, sink: &craft::ui::runtime::windows::HitSink) {
+        use craft::ui::shell::Caption;
+        use craft::window::native::{CaptionEvent, Hits as _};
+        sink.caption(CaptionEvent::Hover(Caption::Maximize));
+        multi_vp::run_frame(rig, vec![], vec![]);
+        sink.caption(CaptionEvent::Press(Caption::Maximize));
+        multi_vp::run_frame(rig, vec![], vec![]);
+        sink.caption(CaptionEvent::Release(Caption::Maximize));
+        multi_vp::run_frame(rig, vec![], vec![]);
+        // Simulate the OS WM_SIZE redraw that updates CaptionRegions at the new window size.
+        multi_vp::run_frame(rig, vec![], vec![]);
+    }
+
+    fn send_viewport_events(rig: &mut MultiViewportRig, vp: ViewportId, evs: Vec<egui::Event>) {
+        if vp == ViewportId::ROOT {
+            multi_vp::run_frame(rig, evs, vec![]);
+        } else {
+            multi_vp::run_frame(rig, vec![], vec![(vp, evs)]);
+        }
+    }
+
+    fn click_client(rig: &mut MultiViewportRig, vp: ViewportId, pos: Pos2) {
+        send_viewport_events(rig, vp, vec![egui::Event::PointerMoved(pos)]);
+        send_viewport_events(
+            rig,
+            vp,
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+        );
+        send_viewport_events(
+            rig,
+            vp,
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        );
+        multi_vp::run_frame(rig, vec![], vec![]);
+    }
+
+    fn double_click_client(rig: &mut MultiViewportRig, vp: ViewportId, pos: Pos2) {
+        send_viewport_events(rig, vp, vec![egui::Event::PointerMoved(pos)]);
+        for _ in 0..2 {
+            send_viewport_events(
+                rig,
+                vp,
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+            );
+            send_viewport_events(
+                rig,
+                vp,
+                vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+            );
+        }
+        multi_vp::run_frame(rig, vec![], vec![]);
+    }
+
+    fn caption_button_rect(host: &WindowHost, vp: ViewportId, button: craft::ui::shell::Caption) -> Rect {
+        host.caption_regions(vp).and_then(|r| r.buttons.iter().find(|(b, _)| *b == button).map(|(_, rect)| *rect)).expect("caption button registered")
+    }
+
+    fn uncovered_move_point(host: &WindowHost, vp: ViewportId) -> Pos2 {
+        use craft::ui::runtime::windows::WindowHit;
+        let regions = host.caption_regions(vp).expect("caption regions published");
+        let band = regions.moves[0];
+        let y = band.center().y;
+        let mut x = band.left() + 8.0;
+        while x < band.right() - 8.0 {
+            let pt = Pos2::new(x, y);
+            if regions.hit(pt) == Some(WindowHit::Move) {
+                return pt;
+            }
+            x += 8.0;
+        }
+        panic!("no uncovered move point in {band:?}; covers={:?}", regions.covers);
+    }
+
+    fn set_pair_focus(focused: ViewportId, unfocused: ViewportId) {
+        let mut f = multi_vp::info(focused);
+        f.focused = Some(true);
+        multi_vp::set_info(focused, f);
+        let mut u = multi_vp::info(unfocused);
+        u.focused = Some(false);
+        multi_vp::set_info(unfocused, u);
+    }
+
+    fn open_three_tabs_and_detach_second(rig: &mut MultiViewportRig) -> (TabWindowId, ViewportId) {
+        for name in ["a.pdf", "b.pdf", "c.pdf"] {
+            rig.app.open_bytes(&rig.ctx, name, None, FIXTURE.to_vec()).unwrap();
+        }
+        multi_vp::run_frame(rig, vec![], vec![]);
+        let peer_id = rig.app.detach_tab_to_new_window(&rig.ctx, 1, Some(Pos2::new(300.0, 120.0))).unwrap();
+        for _ in 0..4 {
+            multi_vp::run_frame(rig, vec![], vec![]);
+        }
+        let peer_vp = rig.app.tab_windows.peer(peer_id).and_then(|p| p.viewport_id).expect("peer viewport opened");
+        (peer_id, peer_vp)
+    }
+
+    #[test]
+    fn single_and_two_window_enlarge_restore_and_double_click() {
+        use craft::ui::shell::Caption;
+        use craft::window::native::{CaptionEvent, Hits as _};
+
+        let mut rig = build_windows_rig();
+        let host = WindowHost::of(&rig.ctx);
+        let root_sink = host.install_hit_sink(ViewportId::ROOT);
+
+        // --- Scenario 1: Single window (Home, Enlarge/Restore, BandDouble) ---
+        for _ in 0..3 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        click_maximize_sink(&mut rig, &root_sink);
+        assert_eq!(multi_vp::info(ViewportId::ROOT).maximized, Some(true), "MAIN Enlarge must maximize");
+        click_maximize_sink(&mut rig, &root_sink);
+        assert_eq!(multi_vp::info(ViewportId::ROOT).maximized, Some(false), "MAIN Restore must un-maximize");
+
+        let pt = uncovered_move_point(&host, ViewportId::ROOT);
+        root_sink.caption(CaptionEvent::BandDouble([pt.x, pt.y]));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(multi_vp::info(ViewportId::ROOT).maximized, Some(true), "MAIN BandDouble must maximize");
+
+        let pt = uncovered_move_point(&host, ViewportId::ROOT);
+        root_sink.caption(CaptionEvent::BandDouble([pt.x, pt.y]));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(multi_vp::info(ViewportId::ROOT).maximized, Some(false), "MAIN BandDouble must restore");
+
+        // Maximize MAIN before detaching a tab into Window 2.
+        click_maximize_sink(&mut rig, &root_sink);
+        assert_eq!(multi_vp::info(ViewportId::ROOT).maximized, Some(true));
+        let (_peer_id, peer_vp) = open_three_tabs_and_detach_second(&mut rig);
+
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false));
+        let peer_rect = multi_vp::info(peer_vp).inner_rect.unwrap();
+        assert!(peer_rect.width() < 1920.0 && peer_rect.height() < 1032.0, "detached window must be normal size: {peer_rect:?}");
+
+        // --- Scenario 2a: Detached window WITHOUT HitSink (client clicks & client double-click) ---
+        let peer_max_btn = caption_button_rect(&host, peer_vp, Caption::Maximize);
+        click_client(&mut rig, peer_vp, peer_max_btn.center());
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "PEER client Enlarge without HitSink must maximize");
+
+        let peer_restore_btn = caption_button_rect(&host, peer_vp, Caption::Maximize);
+        click_client(&mut rig, peer_vp, peer_restore_btn.center());
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "PEER client Restore without HitSink must un-maximize");
+
+        let pt = uncovered_move_point(&host, peer_vp);
+        double_click_client(&mut rig, peer_vp, pt);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "PEER client title-bar double-click must maximize");
+        let peer_restore_btn = caption_button_rect(&host, peer_vp, Caption::Maximize);
+        click_client(&mut rig, peer_vp, peer_restore_btn.center());
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false));
+
+        // --- Scenario 2b: Detached window WITH HitSink (Windows subclass) ---
+        let peer_sink = host.install_hit_sink(peer_vp);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "PEER HitSink Enlarge must maximize");
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "PEER HitSink Restore must un-maximize");
+
+        let pt = uncovered_move_point(&host, peer_vp);
+        peer_sink.caption(CaptionEvent::BandDouble([pt.x, pt.y]));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "PEER HitSink BandDouble must maximize");
+
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "PEER HitSink Restore after double-click must un-maximize");
+    }
+
+    #[test]
+    fn multi_window_focus_switching_window_three_and_close_scenarios() {
+        use craft::ui::shell::Caption;
+
+        let mut rig = build_windows_rig();
+        let host = WindowHost::of(&rig.ctx);
+        for _ in 0..2 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        let (peer_id, peer_vp) = open_three_tabs_and_detach_second(&mut rig);
+        let peer_sink = host.install_hit_sink(peer_vp);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+
+        // --- Scenario 3: Focus switching, independent tab opens, unfocused Enlarge, Window 3 ---
+        set_pair_focus(ViewportId::ROOT, peer_vp);
+        multi_vp::run_frame(&mut rig, vec![egui::Event::WindowFocused(true)], vec![]);
+        assert_eq!(rig.app.focused_window(), TabWindowId::MAIN, "MAIN must gain focus without peer sizing pass stealing it back");
+        rig.app.open_bytes(&rig.ctx, "d.pdf", None, FIXTURE.to_vec()).unwrap();
+        assert_eq!(tab_names(&rig.app, TabWindowId::MAIN), vec!["a.pdf", "c.pdf", "d.pdf"]);
+        assert_eq!(tab_names(&rig.app, peer_id), vec!["b.pdf"]);
+
+        // Click Enlarge on UNFOCUSED PEER while MAIN is focused.
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "unfocused PEER Enlarge must maximize");
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false));
+
+        // Focus PEER, open e.pdf -> lands in PEER, then detach e.pdf into Window 3.
+        set_pair_focus(peer_vp, ViewportId::ROOT);
+        multi_vp::run_frame(&mut rig, vec![], vec![(peer_vp, vec![egui::Event::WindowFocused(true)])]);
+        assert_eq!(rig.app.focused_window(), peer_id);
+        rig.app.open_bytes(&rig.ctx, "e.pdf", None, FIXTURE.to_vec()).unwrap();
+        assert_eq!(tab_names(&rig.app, peer_id), vec!["b.pdf", "e.pdf"]);
+
+        let e_idx = rig.app.views.iter().position(|v| rig.app.session.get(v.id).is_some_and(|d| d.name == "e.pdf")).unwrap();
+        let peer2_id = rig.app.detach_tab_to_new_window(&rig.ctx, e_idx, Some(Pos2::new(420.0, 180.0))).unwrap();
+        for _ in 0..3 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        let peer2_vp = rig.app.tab_windows.peer(peer2_id).and_then(|p| p.viewport_id).expect("peer2 viewport opened");
+        let peer2_sink = host.install_hit_sink(peer2_vp);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        click_maximize_sink(&mut rig, &peer2_sink);
+        assert_eq!(multi_vp::info(peer2_vp).maximized, Some(true), "Window 3 Enlarge must maximize");
+        click_maximize_sink(&mut rig, &peer2_sink);
+        assert_eq!(multi_vp::info(peer2_vp).maximized, Some(false), "Window 3 Restore must un-maximize");
+
+        // Move e.pdf back from Window 3 into PEER -> Window 3 auto-closes.
+        let e_idx = rig.app.views.iter().position(|v| rig.app.session.get(v.id).is_some_and(|d| d.name == "e.pdf")).unwrap();
+        rig.app.move_tab_to_window_at(&rig.ctx, e_idx, peer_id, Place::Main, 1).unwrap();
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(rig.app.window_count(), 2, "empty Window 3 must auto-close after moving its last tab");
+        assert_eq!(tab_names(&rig.app, peer_id), vec!["b.pdf", "e.pdf"]);
+
+        // Minimize button on PEER works via client click.
+        let min_rect = caption_button_rect(&host, peer_vp, Caption::Minimize);
+        click_client(&mut rig, peer_vp, min_rect.center());
+        assert_eq!(multi_vp::info(peer_vp).minimized, Some(true), "PEER Minimize button must minimize");
+        let mut p = multi_vp::info(peer_vp);
+        p.minimized = Some(false);
+        multi_vp::set_info(peer_vp, p);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+
+        // --- Scenario 4: Dirty close guard in PEER holds PEER open while clean MAIN stays untouched ---
+        let b_idx = rig.app.views.iter().position(|v| v.pane.window == peer_id).unwrap();
+        rig.app.focus_tab(&rig.ctx, b_idx);
+        assert!(rig.app.apply_edit(&rig.ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        let close_btn = caption_button_rect(&host, peer_vp, Caption::Close);
+        click_client(&mut rig, peer_vp, close_btn.center());
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(rig.app.window_count(), 2, "dirty PEER must stay open while asking about unsaved changes");
+        assert!(rig.app.dialogs.is_open::<UnsavedChangesDialog>(), "unsaved-changes dialog must open for dirty PEER");
+        let dialog_id = rig.app.close_guard_dialog.expect("close_guard_dialog recorded");
+        assert!(rig.app.dialogs.cancel_by_id(&rig.ctx, dialog_id));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert!(rig.app.close_guard.is_none(), "cancelling the dialog must end the close guard");
+        assert!(!rig.app.dialogs.is_open::<UnsavedChangesDialog>());
+        rig.app.undo(&rig.ctx);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+
+        // --- Scenario 5: Close MAIN while PEER stays open, then Enlarge/Restore on sole PEER ---
+        rig.app.request_close_window(&rig.ctx, TabWindowId::MAIN);
+        for _ in 0..3 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        assert!(rig.app.tab_windows.main_hidden);
+        assert_eq!(rig.app.window_count(), 1);
+        assert_eq!(rig.app.focused_window(), peer_id);
+
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "sole PEER Enlarge must maximize");
+        click_maximize_sink(&mut rig, &peer_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "sole PEER Restore must un-maximize");
+    }
+
+    #[test]
+    fn focused_peer_window_commands_act_on_peer_not_main() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        let ctx = egui::Context::default();
+        for name in ["a.pdf", "b.pdf", "c.pdf", "d.pdf"] {
+            app.open_bytes(&ctx, name, None, FIXTURE.to_vec()).unwrap();
+        }
+        // Open Combine files in MAIN so we can verify Ctrl+Tab in PEER ignores it.
+        app.combine_tab.open = true;
+
+        // Detach b.pdf into Window 2, then move c.pdf into Window 2 (MAIN: a, d; PEER: b, c).
+        let peer_id = app.detach_tab_to_new_window(&ctx, 1, None).unwrap();
+        let c_idx = app.views.iter().position(|v| app.session.get(v.id).is_some_and(|d| d.name == "c.pdf")).unwrap();
+        app.move_tab_to_window_at(&ctx, c_idx, peer_id, Place::Main, 1).unwrap();
+        assert_eq!(app.focused_window(), peer_id);
+
+        // `view.full_screen` while PEER is focused must toggle PEER's screen_mode, not MAIN's.
+        assert_eq!(app.screen_mode, ScreenMode::Standard);
+        assert_eq!(app.tab_windows.peer(peer_id).unwrap().screen_mode, ScreenMode::Standard);
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.full_screen");
+        });
+        assert_eq!(app.screen_mode, ScreenMode::Standard, "MAIN screen_mode must remain Standard");
+        assert_eq!(app.tab_windows.peer(peer_id).unwrap().screen_mode, ScreenMode::FullScreen, "PEER must enter FullScreen");
+
+        // Exit FullScreen on PEER.
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.full_screen");
+        });
+        assert_eq!(app.tab_windows.peer(peer_id).unwrap().screen_mode, ScreenMode::Standard);
+
+        // `view.split` while PEER is focused must split PEER, not MAIN.
+        assert!(app.panes.split.is_none());
+        assert!(app.tab_windows.peer(peer_id).unwrap().split.is_none());
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.split");
+        });
+        assert!(app.panes.split.is_none(), "MAIN must remain unsplit");
+        assert!(app.tab_windows.peer(peer_id).unwrap().split.is_some(), "PEER must be split");
+        // Unsplit PEER cleanly before testing next_tab.
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.split");
+        });
+        assert!(app.tab_windows.peer(peer_id).unwrap().split.is_none());
+
+        // `view.next_tab` in PEER must cycle only between b.pdf and c.pdf, never opening MAIN's Combine tab.
+        let active_name = |app: &PdfCraftApp| app.active.and_then(|i| app.views.get(i)).and_then(|v| app.session.get(v.id)).map(|d| d.name.clone());
+        let first = active_name(&app);
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.next_tab");
+        });
+        let second = active_name(&app);
+        assert_ne!(first, second, "next_tab must advance inside PEER");
+        assert!(!app.combine_tab.focused, "PEER next_tab must never focus MAIN's Combine tab");
+        app.with_focused_window_state(|app| {
+            app.run_command(&ctx, "view.next_tab");
+        });
+        assert_eq!(active_name(&app), first, "next_tab must wrap back inside PEER without visiting Combine");
+        assert!(!app.combine_tab.focused);
+    }
+
+    #[test]
+    fn visible_front_views_stay_unblocked_across_two_windows() {
+        let mut rig = build_windows_rig();
+        for name in ["a.pdf", "b.pdf", "c.pdf"] {
+            rig.app.open_bytes(&rig.ctx, name, None, FIXTURE.to_vec()).unwrap();
+        }
+        let peer_id = rig.app.detach_tab_to_new_window(&rig.ctx, 1, None).unwrap();
+        for _ in 0..3 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+
+        // MAIN has a.pdf + c.pdf (c.pdf front); PEER has b.pdf (front).
+        // Both visible front tabs must be unblocked while PEER has OS focus; background tab a.pdf stays blocked.
+        let idx_of = |app: &PdfCraftApp, name: &str| app.views.iter().position(|v| app.session.get(v.id).is_some_and(|d| d.name == name)).unwrap();
+        assert!(rig.app.views[idx_of(&rig.app, "a.pdf")].session.objects.is_input_blocked(), "background tab in MAIN must be blocked");
+        assert!(!rig.app.views[idx_of(&rig.app, "c.pdf")].session.objects.is_input_blocked(), "visible front tab in MAIN must stay unblocked");
+        assert!(!rig.app.views[idx_of(&rig.app, "b.pdf")].session.objects.is_input_blocked(), "visible front tab in PEER must stay unblocked");
+
+        // Opening the command palette blocks all windows' object input and renders only in the focused window.
+        rig.app.palette_open = true;
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert!(rig.app.views[idx_of(&rig.app, "c.pdf")].session.objects.is_input_blocked());
+        assert!(rig.app.views[idx_of(&rig.app, "b.pdf")].session.objects.is_input_blocked());
+        rig.app.palette_open = false;
+
+        // When neither window has OS focus, all views become blocked.
+        let peer_vp = rig.app.tab_windows.peer(peer_id).and_then(|p| p.viewport_id).unwrap();
+        for vp in [ViewportId::ROOT, peer_vp] {
+            let mut info = multi_vp::info(vp);
+            info.focused = Some(false);
+            multi_vp::set_info(vp, info);
+        }
+        multi_vp::run_frame(&mut rig, vec![egui::Event::WindowFocused(false)], vec![(peer_vp, vec![egui::Event::WindowFocused(false)])]);
+        // `logic()` runs before `run_ui()` processes `WindowFocused(false)`, so run one more frame to observe it.
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert!(rig.app.views[idx_of(&rig.app, "c.pdf")].session.objects.is_input_blocked());
+        assert!(rig.app.views[idx_of(&rig.app, "b.pdf")].session.objects.is_input_blocked());
+    }
+
+    #[test]
+    fn asking_tab_prefers_closing_window_and_cancelled_picker_clears_open_target() {
+        let mut app = PdfCraftApp::for_unit_tests();
+        let ctx = egui::Context::default();
+        app.open_bytes(&ctx, "shared.pdf", None, FIXTURE.to_vec()).unwrap();
+        let doc_id = app.views[0].id;
+        // Duplicate into a second tab and detach the twin into Window 2.
+        app.duplicate_tab(0);
+        let peer_id = app.detach_tab_to_new_window(&ctx, 1, None).unwrap();
+        let main_idx = app.tabs_in_window(TabWindowId::MAIN)[0];
+        let peer_idx = app.tabs_in_window(peer_id)[0];
+
+        // Even if MAIN's twin is active, closing PEER resolves asking_tab to PEER's tab.
+        app.active = Some(main_idx);
+        app.tab_windows.closing_window = Some(peer_id);
+        assert_eq!(app.asking_tab(doc_id), Some(peer_idx));
+        app.tab_windows.closing_window = None;
+
+        // Cancelling a file picker after clicking + Open in PEER clears open_target so later opens
+        // follow the focused window rather than sticking to PEER.
+        app.set_open_target_window(peer_id);
+        app.open_dialog();
+        app.process_picks(&ctx);
+        assert_eq!(app.tab_windows.open_target, None);
     }
 }
