@@ -996,6 +996,21 @@ impl PdfCraftApp {
 
         let output = shown.output;
         self.swap_out_peer_id(win_id, saved, viewport_seen, ui.ctx());
+        if let Some(vp) = viewport_seen
+            && vp != ViewportId::ROOT
+        {
+            // `craft-ui`'s `frame::end_pass` prunes every `PerViewport` record absent from
+            // `ROOT`'s `raw.viewports`. On Frame 1 of a newly opened immediate viewport, `eframe`
+            // constructed `ROOT`'s `RawInput` before the peer window existed, so `vp` is not yet
+            // listed there. Without registering `vp` before `ROOT`'s `end_pass`, `craft-ui` prunes
+            // `Record[vp].sink`, permanently orphaning the Win32 `HitSink` subclassed on `hwnd`
+            // (causing Enlarge clicks and title-bar double-clicks to be swallowed on Windows).
+            let ctx = ui.ctx();
+            let peer_info = ctx.input_for(vp, |i| i.raw.viewports.get(&vp).cloned()).unwrap_or_default();
+            ctx.input_mut(|i| {
+                i.raw.viewports.entry(vp).or_insert(peer_info);
+            });
+        }
 
         if output.focus_gained || interacted {
             self.tab_windows.focused = win_id;
@@ -1731,6 +1746,8 @@ mod tests {
             static WORK_AREA: RefCell<Rect> = RefCell::new(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1032.0)));
             static SAVED_NORMAL: RefCell<HashMap<ViewportId, Rect>> = RefCell::new(HashMap::new());
             static TIME: RefCell<f64> = const { RefCell::new(0.0) };
+            static AUTO_ROUTE_FRAME_ONE: RefCell<bool> = const { RefCell::new(false) };
+            static ROUTED_SINKS: RefCell<HashMap<ViewportId, craft::ui::runtime::windows::HitSink>> = RefCell::new(HashMap::new());
         }
 
         pub fn reset() {
@@ -1741,6 +1758,16 @@ mod tests {
             COMMANDS.with(|c| c.borrow_mut().clear());
             SAVED_NORMAL.with(|s| s.borrow_mut().clear());
             TIME.with(|t| *t.borrow_mut() = 0.0);
+            AUTO_ROUTE_FRAME_ONE.with(|f| *f.borrow_mut() = false);
+            ROUTED_SINKS.with(|s| s.borrow_mut().clear());
+        }
+
+        pub fn set_auto_route_frame_one(on: bool) {
+            AUTO_ROUTE_FRAME_ONE.with(|f| *f.borrow_mut() = on);
+        }
+
+        pub fn routed_sink(id: ViewportId) -> Option<craft::ui::runtime::windows::HitSink> {
+            ROUTED_SINKS.with(|s| s.borrow().get(&id).cloned())
         }
 
         fn current_time() -> f64 {
@@ -1818,11 +1845,13 @@ mod tests {
 
         pub fn renderer(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
             let id = viewport.ids.this;
+            let mut is_first_pass = false;
             let patch_cmds = BUILDERS.with(|builders| {
                 let mut builders = builders.borrow_mut();
                 match builders.get_mut(&id) {
                     Some(existing) => existing.patch(viewport.builder).0,
                     None => {
+                        is_first_pass = true;
                         let pos = viewport.builder.position.unwrap_or(Pos2::new(160.0, 102.0));
                         let size = viewport.builder.inner_size.unwrap_or(Vec2::new(1100.0, 800.0));
                         let rect = Rect::from_min_size(pos, size);
@@ -1876,7 +1905,16 @@ mod tests {
                 }
             });
             let mut cb = viewport.viewport_ui_cb;
-            let mut output = ctx.run_ui(input, |ui| cb(ui));
+            let auto_route = is_first_pass && AUTO_ROUTE_FRAME_ONE.with(|f| *f.borrow());
+            let mut output = ctx.run_ui(input, |ui| {
+                cb(ui);
+                // Mirror Windows `craft_ui::runtime::windows::viewport::show_viewport` calling
+                // `route_hit_test` at the end of the newly created viewport's Frame 1 pass.
+                if auto_route {
+                    let sink = WindowHost::of(ui.ctx()).install_hit_sink(id);
+                    ROUTED_SINKS.with(|s| s.borrow_mut().insert(id, sink));
+                }
+            });
             output.textures_delta.clear();
             for (vp_id, vp_out) in &output.viewport_output {
                 for cmd in &vp_out.commands {
@@ -2140,6 +2178,60 @@ mod tests {
 
         click_maximize_sink(&mut rig, &peer_sink);
         assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "PEER HitSink Restore after double-click must un-maximize");
+    }
+
+    #[test]
+    fn peer_window_hit_sink_installed_on_frame_one_survives_root_prune() {
+        use craft::window::native::{CaptionEvent, Hits as _};
+
+        let mut rig = build_windows_rig();
+        let host = WindowHost::of(&rig.ctx);
+        multi_vp::set_auto_route_frame_one(true);
+
+        for _ in 0..2 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        let (_peer_id, peer_vp) = open_three_tabs_and_detach_second(&mut rig);
+        let frame_one_sink = multi_vp::routed_sink(peer_vp).expect("HitSink installed on Frame 1");
+
+        // On Windows, `win32::ROUTED[hwnd]` permanently holds the `HitSink` installed on Frame 1.
+        // If `ROOT`'s Frame 1 `end_pass` prunes `PerViewport::<Record>[peer_vp]`, `frame_one_sink`
+        // becomes orphaned: `WM_NCHITTEST` still returns `HTMAXBUTTON` (Snap Layouts shows), while
+        // `Enlarge` clicks and first `BandDouble` are swallowed into the orphaned sink!
+        click_maximize_sink(&mut rig, &frame_one_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "Frame-1 HitSink Enlarge must maximize detached peer window");
+
+        click_maximize_sink(&mut rig, &frame_one_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "Frame-1 HitSink Restore must un-maximize detached peer window");
+
+        let pt = uncovered_move_point(&host, peer_vp);
+        frame_one_sink.caption(CaptionEvent::BandDouble([pt.x, pt.y]));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "Frame-1 HitSink first BandDouble must maximize immediately");
+
+        let pt = uncovered_move_point(&host, peer_vp);
+        frame_one_sink.caption(CaptionEvent::BandDouble([pt.x, pt.y]));
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        multi_vp::run_frame(&mut rig, vec![], vec![]);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(false), "Frame-1 HitSink second BandDouble must restore immediately");
+
+        // Enlarge must still work immediately after restoring.
+        click_maximize_sink(&mut rig, &frame_one_sink);
+        assert_eq!(multi_vp::info(peer_vp).maximized, Some(true), "Frame-1 HitSink Enlarge after Restore must maximize");
+
+        // Detach another tab into Window 3: its Frame-1 HitSink must also survive ROOT's end_pass.
+        let c_idx = rig.app.views.iter().position(|v| rig.app.session.get(v.id).is_some_and(|d| d.name == "c.pdf")).unwrap();
+        let peer2_id = rig.app.detach_tab_to_new_window(&rig.ctx, c_idx, Some(Pos2::new(420.0, 180.0))).unwrap();
+        for _ in 0..3 {
+            multi_vp::run_frame(&mut rig, vec![], vec![]);
+        }
+        let peer2_vp = rig.app.tab_windows.peer(peer2_id).and_then(|p| p.viewport_id).expect("peer2 viewport opened");
+        let peer2_sink = multi_vp::routed_sink(peer2_vp).expect("Window 3 HitSink installed on Frame 1");
+        click_maximize_sink(&mut rig, &peer2_sink);
+        assert_eq!(multi_vp::info(peer2_vp).maximized, Some(true), "Window 3 Frame-1 HitSink Enlarge must maximize");
+        click_maximize_sink(&mut rig, &peer2_sink);
+        assert_eq!(multi_vp::info(peer2_vp).maximized, Some(false), "Window 3 Frame-1 HitSink Restore must un-maximize");
     }
 
     #[test]
