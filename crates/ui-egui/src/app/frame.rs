@@ -9,17 +9,20 @@ impl PdfCraftApp {
     /// command states and host. eframe calls the hook once per frame, before the first pass, so
     /// a second pass of the same frame runs on what this call set and fires nothing twice.
     pub(super) fn prepare_raw_input(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
-        // The toolkit gives the undecorated window its caption back whenever it changes the window's flags (maximize,
-        // restore, ...): take it off again before the frame is laid out.
-        #[cfg(target_os = "windows")]
-        if let Some(window_frame) = self.window_frame.as_mut() {
-            window_frame();
-        }
+        crate::tab_windows::ensure_pointer_release_plugin(ctx);
         // Preferences and the control channel only change `title_bar_choice`; the window follows on the
         // next frame. Asking the policy again when nothing changed would re-read the platform each frame.
         if self.applied_title_bar != Some(self.title_bar_choice) {
             self.applied_title_bar = Some(self.title_bar_choice);
             self.set_title_bar_choice(ctx, self.title_bar_choice);
+        }
+        // The toolkit gives undecorated windows their caption back whenever it changes window flags (maximize,
+        // restore, ...): take it off again before the frame is laid out, only while the integrated frame is active.
+        #[cfg(target_os = "windows")]
+        if matches!(craft::ui::runtime::windows::WindowHost::of(ctx).frame(), craft::window::policy::Frame::Integrated(_))
+            && let Some(window_frame) = self.window_frame.as_mut()
+        {
+            window_frame();
         }
         self.control_before_input(ctx);
         let typing_refused = std::mem::take(&mut self.typing_refused);
@@ -29,13 +32,13 @@ impl PdfCraftApp {
                 if typing_refused && fired.source == craft::ui::runtime::commands::FireSource::Key {
                     continue;
                 }
-                self.run_fired(ctx, fired);
+                self.with_focused_window_state(|app| app.run_fired(ctx, fired));
             }
             for declined in &output.declined {
                 self.run_declined(declined);
             }
             self.sync_host_locale();
-            let commands = crate::commands::catalog::command_input(self, ctx);
+            let commands = self.with_focused_window_state(|app| crate::commands::catalog::command_input(app, ctx));
             FrameInput::new(self.root_env(ctx)).commands(commands).host(self.host.clone())
         });
         self.last_frame_active = self.active_ids().map(|(_, id)| id);

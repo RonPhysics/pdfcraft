@@ -34,7 +34,9 @@ pub(crate) fn shell(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     let fallback_rail = window_ui && !app.rail_controls_top && side_panels::rail_anchor(app).is_none();
     // The view controls in a bar above the document (#5240): the bar is its own row, so it never covers the page.
     let controls_bar = window_ui && app.rail_controls_top && app.active_ids().is_some() && !app.full_screen_document();
-    let out = AppShell::new(WindowKey::main())
+    let current_window = app.current_window();
+    let window_key = if current_window.is_main() { WindowKey::main() } else { WindowKey::new(format!("document-window-{}", current_window.0)) };
+    let out = AppShell::new(window_key)
         .toast_alignment(egui::Align2::CENTER_BOTTOM)
         .screen_mode(Bind::given(app.screen_mode))
         // A presentation shows the page and nothing else, so no reveal brings the bars back.
@@ -97,6 +99,8 @@ fn window_body(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             Some(view) => view.dropped_files = Some((usize::MAX, files)),
             None => {
                 let ctx = ui.ctx().clone();
+                let target = app.current_window();
+                app.set_open_target_window(target);
                 app.open_dropped(&ctx, files);
             }
         }
@@ -106,7 +110,7 @@ fn window_body(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
 /// The title bar: Home, the document tabs and Open, then the community, shortcuts, theme and
 /// Preferences buttons. The window's caption buttons are the bar's own.
 fn title_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
-    let ctx = ui.ctx().clone();
+    let current_window = app.current_window();
     let (theme_icon, theme_label) = match app.theme_preference {
         ModeChoice::System => ("monitor", tl!("Use system setting")),
         ModeChoice::Light => ("sun", tl!("Light gray")),
@@ -135,16 +139,18 @@ fn title_bar(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             IconButton::command(IconId::new("settings"), "app.preferences").show(ui);
         })
         .show(ui, |ui, _| {
-            let home = app.active.is_none() && !app.combine_showing();
+            let home = app.active.is_none() && !(current_window.is_main() && app.combine_showing());
             if IconButton::new(IconId::new(HOME_ICON)).label(tl!("Home")).selected(home).show(ui).clicked() {
                 app.active = None;
-                app.combine_tab.focused = false;
+                if current_window.is_main() {
+                    app.combine_tab.focused = false;
+                }
             }
             doc_tabs::strip(app, ui, Place::Main);
         })
         .output;
     if out.close_requested {
-        app.request_quit(&ctx);
+        app.queue_close_window(current_window);
     }
 }
 

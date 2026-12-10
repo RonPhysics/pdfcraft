@@ -77,6 +77,9 @@ impl PdfCraftApp {
                 self.notify_fmt("Couldn't show the file picker: {e}", &[("e", cause.as_str())]);
             }
             let chosen = matches!(picked, Picked::Paths(_) | Picked::Contents(_));
+            if !chosen {
+                self.tab_windows.open_target = None;
+            }
             if chosen && !self.still_pick_target(target) {
                 continue;
             }

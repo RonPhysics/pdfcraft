@@ -280,14 +280,11 @@ impl PdfCraftApp {
                 }
             }
             crate::menus::PANEL => self.choose_right_panel(crate::menus::panel(&fired.command)),
-            crate::menus::DOCUMENT => {
-                if let Some(i) = crate::menus::param_index(&fired.command).filter(|&i| i < self.views.len()) {
-                    self.active = Some(i);
-                }
-            }
             "file.open_recent" if crate::menus::param_index(&fired.command).is_some() => {
                 let path = crate::menus::param_index(&fired.command).and_then(|i| self.recent.get(i)).map(|r| r.path.clone());
                 if let Some(path) = path {
+                    let target = self.focused_window();
+                    self.set_open_target_window(target);
                     self.open_recent(&path);
                 }
             }
@@ -302,6 +299,27 @@ impl PdfCraftApp {
                 if let Some(g) = group {
                     self.select_tool(ctx, g.id);
                 }
+            }
+            _ => return self.run_window_catalog_command(ctx, fired),
+        }
+        true
+    }
+
+    fn run_window_catalog_command(&mut self, ctx: &egui::Context, fired: &Fired) -> bool {
+        match fired.command.id.as_str() {
+            crate::menus::DOCUMENT => {
+                if let Some(i) = crate::menus::param_index(&fired.command).filter(|&i| i < self.views.len()) {
+                    self.focus_tab(ctx, i);
+                }
+            }
+            crate::menus::MOVE_TAB_TO_NEW_WINDOW => {
+                if let Some(i) = self.active {
+                    self.detach_tab_to_new_window(ctx, i, None);
+                }
+            }
+            crate::menus::MERGE_ALL_WINDOWS => {
+                let target = self.focused_window();
+                self.merge_all_windows(ctx, target);
             }
             _ => return false,
         }
@@ -445,10 +463,18 @@ impl PdfCraftApp {
 
     fn run_file_command(&mut self, ctx: &egui::Context, id: &str, active: Option<usize>) -> Option<bool> {
         match id {
-            "file.open" => self.open_dialog(),
+            "file.open" => {
+                let target = self.focused_window();
+                self.set_open_target_window(target);
+                self.open_dialog();
+            }
             "file.open_recent" => match self.recent.first().map(|r| r.path.clone()) {
                 // The palette runs commands without a submenu: open the most recent file.
-                Some(p) => self.open_recent(&p),
+                Some(p) => {
+                    let target = self.focused_window();
+                    self.set_open_target_window(target);
+                    self.open_recent(&p);
+                }
                 None => self.notify_tr("No recent files"),
             },
             "file.clear_recent" if self.recent.is_empty() => self.notify_tr("No recent files"),
@@ -462,9 +488,10 @@ impl PdfCraftApp {
             }
             "file.close" => match active {
                 Some(i) => self.request_close_tab(ctx, i),
-                // macOS ⌘W closes the window when no document is open (#869), through the quit guard.
+                // macOS ⌘W closes the window when no document is open (#869), through the window close guard.
                 None if crate::commands::mac_shortcuts(ctx) && !cfg!(target_arch = "wasm32") => {
-                    self.request_quit(ctx);
+                    let target = self.focused_window();
+                    self.request_close_window(ctx, target);
                 }
                 None => {}
             },
@@ -1083,8 +1110,10 @@ impl PdfCraftApp {
         // The tabs of the strip being worked in: split view's second pane steps through its own.
         let place = self.active.and_then(|i| self.place_of(i)).unwrap_or_default();
         let tabs = self.tabs_in(place);
-        let count = tabs.len() + usize::from(place == crate::panes::Place::Main && self.combine_tab.open);
-        let current = if self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
+        let has_combine = self.current_window().is_main() && place == crate::panes::Place::Main && self.combine_tab.open;
+        let count = tabs.len() + usize::from(has_combine);
+        let current =
+            if has_combine && self.combine_showing() { Some(tabs.len()) } else { self.active.and_then(|a| tabs.iter().position(|&i| i == a)) };
         let Some(next) = tab_after(current, count, forward) else { return };
         match tabs.get(next) {
             Some(&i) => self.active = Some(i),

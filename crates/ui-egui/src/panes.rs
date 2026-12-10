@@ -42,7 +42,9 @@ pub(crate) struct ViewPane {
     /// This view among all of the app's views, unique for the app's life: two views of one
     /// document keep their own scroll position and floating bars under it (`DocView::view_key`).
     pub(crate) key: u64,
-    /// Where the tab shows.
+    /// Which application window owns this tab.
+    pub(crate) window: crate::TabWindowId,
+    /// Where the tab shows within its window.
     pub(crate) place: Place,
     /// Whether `place` was chosen yet (a new tab opens in the pane the user was working in).
     pub(crate) placed: bool,
@@ -53,7 +55,13 @@ pub(crate) struct ViewPane {
 impl Default for ViewPane {
     fn default() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self { key: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), place: Place::Main, placed: false, shown_seq: 0 }
+        Self {
+            key: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            window: crate::TabWindowId::MAIN,
+            place: Place::Main,
+            placed: false,
+            shown_seq: 0,
+        }
     }
 }
 
@@ -80,9 +88,9 @@ pub struct Panes {
     /// The latest [`ViewPane::shown_seq`] handed out.
     top_seq: u64,
     /// The pane of the tab active last: a new tab opens there.
-    focus: Place,
-    /// The tab (by view key) whose context menu is open, and the strip it was opened on.
-    pub(crate) tab_menu: Option<(Place, u64)>,
+    pub(crate) focus: Place,
+    /// The tab (by view key) whose context menu is open, and the window and strip it was opened on.
+    pub(crate) tab_menu: Option<(crate::TabWindowId, Place, u64)>,
     /// Each open document's edit generation as last seen.
     generations: HashMap<DocId, u64>,
     /// The pane being drawn now (for what belongs to one pane only).
@@ -92,16 +100,18 @@ pub struct Panes {
 impl Panes {}
 
 impl PdfCraftApp {
-    /// The tabs shown in `place`, in their strip's order (indexes into `views`).
+    /// The tabs shown in `place` of the current window, in their strip's order (indexes into `views`).
     pub fn tabs_in(&self, place: Place) -> Vec<usize> {
-        self.views.iter().enumerate().filter(|(_, v)| v.pane.place == place).map(|(i, _)| i).collect()
+        let window = self.current_window();
+        self.views.iter().enumerate().filter(|(_, v)| v.pane.window == window && v.pane.place == place).map(|(i, _)| i).collect()
     }
 
-    /// The tab `place` shows: the active tab when it is there, else the one active there last.
-    /// `None` for the main pane while Home (or Combine files) shows.
+    /// The tab `place` of the current window shows: the active tab when it is there, else the one
+    /// active there last. `None` for the main pane while Home (or Combine files) shows.
     pub fn pane_front(&self, place: Place) -> Option<usize> {
+        let window = self.current_window();
         if let Some(a) = self.active
-            && self.views.get(a).is_some_and(|v| v.pane.place == place)
+            && self.views.get(a).is_some_and(|v| v.pane.window == window && v.pane.place == place)
         {
             return Some(a);
         }
@@ -111,12 +121,13 @@ impl PdfCraftApp {
         self.latest_in(place)
     }
 
-    /// The tab of `place` active last (the first one when none has been).
+    /// The tab of `place` in the current window active last (the first one when none has been).
     fn latest_in(&self, place: Place) -> Option<usize> {
+        let window = self.current_window();
         self.views
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.pane.place == place)
+            .filter(|(_, v)| v.pane.window == window && v.pane.place == place)
             .max_by_key(|(i, v)| (v.pane.shown_seq, std::cmp::Reverse(*i)))
             .map(|(i, _)| i)
     }
@@ -141,9 +152,10 @@ impl PdfCraftApp {
         self.active.and_then(|i| self.views.get(i)).map(|v| v.pane.key)
     }
 
-    /// Bring forward the tab `place` shows (a click in that pane).
+    /// Bring forward the tab `place` of the current window shows (a click in that pane).
     pub fn activate_place(&mut self, place: Place) {
-        if self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.pane.place == place) {
+        let window = self.current_window();
+        if self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.pane.window == window && v.pane.place == place) {
             return;
         }
         if let Some(i) = self.latest_in(place) {
@@ -153,30 +165,35 @@ impl PdfCraftApp {
     }
 
     /// Keep the panes consistent, once a frame before anything is drawn and before every change
-    /// here: new tabs go to the pane the user was working in, a pane left without tabs ends split
-    /// view, the views of a document changed through another view catch up, and the active tab
-    /// becomes its pane's latest.
+    /// here: new tabs go to the window and pane the user was working in, a pane left without tabs
+    /// ends split view, the views of a document changed through another view catch up, and the
+    /// active tab becomes its pane's latest.
     pub(crate) fn settle_panes(&mut self, ctx: &egui::Context) {
+        let window = self.current_window();
+        let target_window = self.effective_open_window();
         let split = self.panes.split.is_some();
         let focus = if split { self.panes.focus } else { Place::Main };
         for v in &mut self.views {
             if !v.pane.placed {
-                v.pane.place = focus;
+                v.pane.window = target_window;
+                v.pane.place = if target_window == window { focus } else { Place::Main };
                 v.pane.placed = true;
             }
-            if v.pane.place == Place::Second && !split {
+            if v.pane.window == window && v.pane.place == Place::Second && !split {
                 v.pane.place = Place::Main;
             }
         }
         if split {
-            let has = |p: Place| self.views.iter().any(|v| v.pane.place == p);
+            let has = |p: Place| self.views.iter().any(|v| v.pane.window == window && v.pane.place == p);
             if !has(Place::Main) || !has(Place::Second) {
                 self.unsplit();
             }
         }
         self.sync_views(ctx);
         if let Some(v) = self.active.and_then(|i| self.views.get_mut(i)) {
-            self.panes.focus = v.pane.place;
+            if v.pane.window == window {
+                self.panes.focus = v.pane.place;
+            }
             if v.pane.shown_seq != self.panes.top_seq || self.panes.top_seq == 0 {
                 self.panes.top_seq = self.panes.top_seq.saturating_add(1);
                 v.pane.shown_seq = self.panes.top_seq;
@@ -245,9 +262,16 @@ impl PdfCraftApp {
         if self.views[new_idx].pinned {
             self.views[new_idx].group = None;
         } else {
-            let place = self.views[new_idx].pane.place;
-            let left_group = if new_idx > 0 { self.views.get(new_idx - 1).filter(|v| v.pane.place == place).and_then(|v| v.group) } else { None };
-            let right_group = self.views.get(new_idx + 1).filter(|v| v.pane.place == place).and_then(|v| v.group);
+            let (win, place) = (self.views[new_idx].pane.window, self.views[new_idx].pane.place);
+            let left_group = (0..new_idx)
+                .rev()
+                .find(|&j| self.views.get(j).is_some_and(|v| v.pane.window == win && v.pane.place == place))
+                .and_then(|j| self.views.get(j))
+                .and_then(|v| v.group);
+            let right_group = (new_idx + 1..self.views.len())
+                .find(|&j| self.views.get(j).is_some_and(|v| v.pane.window == win && v.pane.place == place))
+                .and_then(|j| self.views.get(j))
+                .and_then(|v| v.group);
 
             if left_group.is_some() && left_group == right_group {
                 self.views[new_idx].group = left_group;
@@ -302,17 +326,18 @@ impl PdfCraftApp {
         }
     }
 
-    /// Show tab `index`'s document in `place` too (a second view of it), or bring forward the
-    /// view of it already there.
+    /// Show tab `index`'s document in `place` of the same window too (a second view of it), or
+    /// bring forward the view of it already there.
     fn show_twin(&mut self, index: usize, place: Place) {
         let Some(view) = self.views.get(index) else { return };
-        let id = view.id;
-        if let Some(there) = self.views.iter().position(|v| v.id == id && v.pane.place == place) {
+        let (id, window) = (view.id, view.pane.window);
+        if let Some(there) = self.views.iter().position(|v| v.id == id && v.pane.window == window && v.pane.place == place) {
             self.active = Some(there);
             return;
         }
         let Some(doc) = self.session.get(id) else { return };
         let mut twin = view.twin(&doc.info);
+        twin.pane.window = window;
         twin.pane.place = place;
         twin.pane.placed = true;
         self.views.push(twin);
@@ -329,16 +354,17 @@ impl PdfCraftApp {
         }
     }
 
-    /// End split view: the second pane's tabs join the main strip, except second views of
-    /// documents the main pane has open already, which close.
+    /// End split view in the current window: the second pane's tabs join the main strip, except
+    /// second views of documents the main pane has open already, which close.
     pub fn unsplit(&mut self) {
+        let window = self.current_window();
         self.panes.split = None;
         for i in (0..self.views.len()).rev() {
-            let Some((id, place)) = self.views.get(i).map(|v| (v.id, v.pane.place)) else { continue };
-            if place != Place::Second {
+            let Some((id, win, place)) = self.views.get(i).map(|v| (v.id, v.pane.window, v.pane.place)) else { continue };
+            if win != window || place != Place::Second {
                 continue;
             }
-            if self.views.iter().any(|v| v.id == id && v.pane.place == Place::Main) {
+            if self.views.iter().any(|v| v.id == id && v.pane.window == window && v.pane.place == Place::Main) {
                 self.drop_view(i);
             } else if let Some(v) = self.views.get_mut(i) {
                 v.pane.place = Place::Main;
@@ -346,10 +372,11 @@ impl PdfCraftApp {
         }
     }
 
-    /// Move tab `index` to `place` and make it active. A pane that shows its document already
-    /// keeps the view it has, and the moving one closes. Returns the tab's index afterwards.
+    /// Move tab `index` to `place` within its window and make it active. A pane that shows its
+    /// document already keeps the view it has, and the moving one closes. Returns the tab's index
+    /// afterwards.
     pub fn move_tab_to(&mut self, index: usize, place: Place) -> Option<usize> {
-        let (id, key, from) = self.views.get(index).map(|v| (v.id, v.pane.key, v.pane.place))?;
+        let (id, key, window, from) = self.views.get(index).map(|v| (v.id, v.pane.key, v.pane.window, v.pane.place))?;
         if from == place {
             self.active = Some(index);
             return Some(index);
@@ -357,7 +384,7 @@ impl PdfCraftApp {
         if place == Place::Second && self.panes.split.is_none() {
             self.panes.split = Some(Split::new(false));
         }
-        if let Some(there) = self.views.iter().position(|v| v.id == id && v.pane.place == place && v.pane.key != key) {
+        if let Some(there) = self.views.iter().position(|v| v.id == id && v.pane.window == window && v.pane.place == place && v.pane.key != key) {
             let keep = self.views.get(there).map(|v| v.pane.key);
             self.drop_view(index);
             self.active = keep.and_then(|k| self.tab_with_key(k));
@@ -395,21 +422,10 @@ impl PdfCraftApp {
         if self.has_twin(index) { self.has_unsaved_typing(index) } else { self.has_unsaved_work(index) }
     }
 
-    /// The tab that comes forward when the active tab closes (it was at `index`, in `place`, and
-    /// is gone from `views`): the one that took its place in the same strip, else the strip's last,
-    /// else the tab the other pane shows.
-    pub(crate) fn after_close(&self, place: Place, index: usize) -> Option<usize> {
-        let tabs = self.tabs_in(place);
-        tabs.iter().copied().find(|&i| i >= index).or_else(|| tabs.last().copied()).or_else(|| match place {
-            Place::Main if self.panes.split.is_some() => self.latest_in(Place::Second),
-            Place::Main => None,
-            Place::Second => self.latest_in(Place::Main),
-        })
-    }
-
-    /// The tabs on screen now: what each pane shows (and a comparison's other half).
+    /// The tabs on screen now: what each pane of every open window shows (and a comparison's
+    /// other half).
     pub(crate) fn views_on_screen(&self) -> Vec<usize> {
-        let mut shown = Vec::new();
+        let mut shown = self.all_window_front_views();
         let mut add = |i: Option<usize>| {
             if let Some(i) = i
                 && !shown.contains(&i)
@@ -448,6 +464,7 @@ pub(crate) fn frame(app: &mut PdfCraftApp, ctx: &egui::Context) {
 /// two halves), or split view's two panes.
 pub(crate) fn page_area(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
     app.panes.drawing = Place::Main;
+    let current_window = app.current_window();
     let main = app.pane_front(Place::Main);
     let split = app.panes.split.and_then(|s| Some((s, app.pane_front(Place::Second)?)));
     let (layout, mut at) = match split {
@@ -455,7 +472,8 @@ pub(crate) fn page_area(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         Some((s, _)) => (SplitLayout::TwoUpVertical, SplitAt::lines(vec![s.fraction], Vec::new())),
         None => (SplitLayout::Tile, SplitAt::default()),
     };
-    let active = usize::from(app.active.and_then(|i| app.views.get(i)).is_some_and(|v| v.pane.place == Place::Second));
+    let active =
+        usize::from(app.active.and_then(|i| app.views.get(i)).is_some_and(|v| v.pane.window == current_window && v.pane.place == Place::Second));
     // The drop rule reads the open views up front: the views closure below borrows the app.
     let open: HashSet<u64> = app.views.iter().map(|v| v.pane.key).collect();
     let views = SplitViews::new(tl!("Pages").to_string(), layout, Bind::bound(&mut at))
@@ -485,6 +503,7 @@ pub(crate) fn page_area(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
             app.panes.drawing = Place::Main;
         });
     let output = views.output;
+    app.tab_windows.record_page_rect(current_window, output.edit.response.rect);
     // (While Home shows in the main pane, a click there stays on Home.)
     match output.activated {
         Some(0) if main.is_some() => app.activate_place(Place::Main),
@@ -501,17 +520,25 @@ pub(crate) fn page_area(app: &mut PdfCraftApp, ui: &mut egui::Ui) {
         for document in drop.documents {
             let StripTab::View(key) = document else { continue };
             let Some(index) = app.tab_with_key(key) else { continue };
+            let from_other_window = app.window_of(index) != Some(current_window);
             match drop.target {
                 TabDropTarget::Pane(pane) => {
                     let place = if pane == 0 { Place::Main } else { Place::Second };
-                    if app.place_of(index) != Some(place) {
+                    if from_other_window {
+                        let to = app.tabs_in_window_place(current_window, place).len();
+                        app.queue_move_tab_to_window(key, current_window, place, to);
+                    } else if app.place_of(index) != Some(place) {
                         app.move_tab_to(index, place);
                     }
                 }
                 TabDropTarget::SplitEnd => {
-                    // The strip selects a tab as its drag starts. With other tabs in the pane,
-                    // dropping it on a new split moves it rather than making a second view of it.
-                    if app.place_of(index) == Some(Place::Main) && app.tabs_in(Place::Main).len() > 1 {
+                    if from_other_window {
+                        let place = if app.tabs_in_window_place(current_window, Place::Main).is_empty() { Place::Main } else { Place::Second };
+                        let to = app.tabs_in_window_place(current_window, place).len();
+                        app.queue_move_tab_to_window(key, current_window, place, to);
+                    } else if app.place_of(index) == Some(Place::Main) && app.tabs_in(Place::Main).len() > 1 {
+                        // The strip selects a tab as its drag starts. With other tabs in the pane,
+                        // dropping it on a new split moves it rather than making a second view of it.
                         app.move_tab_to(index, Place::Second);
                     } else {
                         app.split_tab(ui.ctx(), index, false);

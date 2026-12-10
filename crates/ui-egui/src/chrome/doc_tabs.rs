@@ -48,8 +48,9 @@ struct StripEntry {
 
 /// The strip of `place`: its tabs (with group pills) in pane order, then (main strip only) Combine files.
 pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
+    let current_window = app.current_window();
     let (entries, seen_groups, has_combine) = build_strip_entries(app, ui, place);
-    let selected = if place == Place::Main && app.combine_showing() {
+    let selected = if current_window.is_main() && place == Place::Main && app.combine_showing() {
         Some(StripTab::Combine)
     } else {
         app.pane_front(place).and_then(|i| app.views.get(i)).map(|v| StripTab::View(v.pane.key))
@@ -58,11 +59,21 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
     let source = keyed(&entries, |entry: &StripEntry| entry.key.clone()).with_text(|entry: &StripEntry| Cow::Borrowed(entry.label.as_str()));
     let item_count = entries.len();
     let entries_ref = &entries;
-    let wheel_viewport = ui.scope_id().with(("document tab wheel viewport", place));
+    let wheel_viewport = ui.scope_id().with(("document tab wheel viewport", current_window, place));
+    let tear_off = app.can_detach_from(current_window) && !app.other_window_wants_tab_drop(ui.ctx(), current_window);
     let make_strip = || {
         let mut strip = TabStrip::new(strip_label.clone())
             .wheel_browse(wheel_viewport)
-            .takes_drop(DropKind::new(DropPlace::Between, |_: &ListDrag<StripTab>, _| true))
+            .takes_drop(DropKind::new(DropPlace::Between, move |drag: &ListDrag<StripTab>, at| {
+                let insert = match at {
+                    DropAt::Gap { insert, .. } => *insert,
+                    _ => return false,
+                };
+                if has_combine && insert >= item_count {
+                    return false;
+                }
+                !drag.keys.is_empty() && drag.keys.iter().all(|k| matches!(k, StripTab::View(_)))
+            }))
             .can_close(move |key: &StripTab| entries_ref.iter().any(|entry| &entry.key == key && entry.closable))
             .reorder(ReorderRule::new())
             .drag_badge(false)
@@ -73,6 +84,9 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
                 }
                 drag.keys.iter().all(|k| matches!(k, StripTab::View(_)))
             });
+        if tear_off {
+            strip = strip.tear_off();
+        }
         if let Some(selected) = selected.clone() {
             strip = strip.shown(selected);
         }
@@ -98,12 +112,18 @@ pub(crate) fn strip(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place) {
     };
 
     let shown = show_strip_row(ui, place, entries.len(), make_strip, show_strip);
-    let Ok(output) = shown else { return };
+    let Ok((output, open_clicked)) = shown else { return };
+    if open_clicked {
+        app.set_open_target_window(current_window);
+    }
+    if place == Place::Main {
+        app.tab_windows.record_strip_rect(current_window, output.response.response.rect);
+    }
     let group_rects = paint_group_overlays(app, ui, &output.tab_rects);
     let response = output.response.response.clone();
-    handle_strip_output(app, ui, place, &entries, output);
+    handle_strip_output(app, ui, current_window, place, &entries, output);
     show_group_editor(app, ui, place, &seen_groups, &group_rects);
-    show_tab_context_menu(app, ui, place, &response);
+    show_tab_context_menu(app, ui, current_window, place, &response);
 }
 
 fn build_strip_entries(app: &mut PdfCraftApp, ui: &egui::Ui, place: Place) -> (Vec<StripEntry>, HashSet<TabGroupId>, bool) {
@@ -161,7 +181,7 @@ fn build_strip_entries(app: &mut PdfCraftApp, ui: &egui::Ui, place: Place) -> (V
         }
     }
 
-    let has_combine = place == Place::Main && app.combine_tab.open;
+    let has_combine = app.current_window().is_main() && place == Place::Main && app.combine_tab.open;
     if has_combine {
         entries.push(StripEntry {
             key: StripTab::Combine,
@@ -182,11 +202,12 @@ fn show_strip_row<'a>(
     item_count: usize,
     mut make_strip: impl FnMut() -> TabStrip<'a, StripTab>,
     mut show_strip: impl FnMut(&mut egui::Ui, TabStrip<'a, StripTab>) -> TabStripOutput<StripTab>,
-) -> Result<TabStripOutput<StripTab>, egui::Response> {
+) -> Result<(TabStripOutput<StripTab>, bool), egui::Response> {
     if place != Place::Main {
-        return Ok(show_strip(ui, make_strip()));
+        return Ok((show_strip(ui, make_strip()), false));
     }
     let mut shown = None;
+    let mut open_clicked = false;
     let row = Row::new().sizing(Sizing::FillWidth).show(ui, |ui, _| {
         let strip = show_strip(ui, make_strip());
         let memory = ui.scope_id().with("document-tabs-trailing-width");
@@ -219,16 +240,16 @@ fn show_strip_row<'a>(
         };
         let builder = egui::UiBuilder::new().max_rect(room).layout(layout);
         let shown_open = ui.scope_builder(builder, |ui| {
-            Button::command("file.open")
+            let btn = Button::command("file.open")
                 .label(crate::commands::control_label("file.open"))
                 .variant(craft::theme::Variant::GHOST)
                 .icon(IconId::new("plus"))
-                .show(ui)
-                .response
-                .rect
+                .show(ui);
+            (btn.response.rect, btn.response.clicked())
         });
         let drawn = shown_open.response.rect.width();
-        let open = shown_open.inner;
+        let (open, clicked) = shown_open.inner;
+        open_clicked = clicked;
         if all_show {
             let occupied = strip.tab_rects.iter().fold(open, |rect, (_, tab)| rect.union(*tab));
             window_drag_gap(ui, strip.response.response.rect, occupied);
@@ -239,7 +260,7 @@ fn show_strip_row<'a>(
         }
         shown = Some(strip);
     });
-    shown.ok_or(row.output)
+    shown.map(|strip| (strip, open_clicked)).ok_or(row.output)
 }
 
 /// The strip and Open overlap in layout. Only the unused strip after both moves the window.
@@ -329,7 +350,27 @@ fn select_strip_tab(app: &mut PdfCraftApp, tab: StripTab) {
     }
 }
 
-fn handle_strip_output(app: &mut PdfCraftApp, ui: &egui::Ui, place: Place, entries: &[StripEntry], output: TabStripOutput<StripTab>) {
+/// Resolves a display-order insertion position `insert` in `entries` into a strip tab index
+/// among `tabs` (excluding `moved_keys`), respecting group pills and the trailing Combine tab.
+fn strip_insert_index(app: &PdfCraftApp, entries: &[StripEntry], tabs: &[usize], moved_keys: &[StripTab], insert: usize) -> usize {
+    let remaining: Vec<&StripTab> = entries.iter().map(|e| &e.key).filter(|id| !moved_keys.contains(id)).collect();
+    let others: Vec<usize> =
+        tabs.iter().copied().filter(|&i| app.views.get(i).is_none_or(|v| !moved_keys.contains(&StripTab::View(v.pane.key)))).collect();
+    match remaining.get(insert) {
+        Some(StripTab::View(next)) => app.tab_with_key(*next).and_then(|n| others.iter().position(|&i| i == n)).unwrap_or(others.len()),
+        Some(StripTab::Group(gid)) => others.iter().position(|&i| app.views.get(i).is_some_and(|v| v.group == Some(*gid))).unwrap_or(others.len()),
+        Some(StripTab::Combine) | None => others.len(),
+    }
+}
+
+fn handle_strip_output(
+    app: &mut PdfCraftApp,
+    ui: &egui::Ui,
+    current_window: crate::TabWindowId,
+    place: Place,
+    entries: &[StripEntry],
+    output: TabStripOutput<StripTab>,
+) {
     for event in output.response.events {
         match event {
             CollectionEvent::Selection(SelectionChange::Set(keys)) => {
@@ -352,38 +393,38 @@ fn handle_strip_output(app: &mut PdfCraftApp, ui: &egui::Ui, place: Place, entri
             }
             CollectionEvent::Reorder(edit) => {
                 if let (Some(moved), true) = (edit.value(), matches!(edit, EditEvent::Set { .. } | EditEvent::Commit { .. })) {
-                    let remaining: Vec<&StripTab> = entries.iter().map(|e| &e.key).filter(|id| !moved.keys.contains(id)).collect();
-                    let before = remaining.get(moved.to).cloned().cloned();
                     for document in &moved.keys {
                         let StripTab::View(key) = *document else { continue };
                         let Some(from) = app.tab_with_key(key) else { continue };
                         let tabs = app.tabs_in(place);
-                        let others: Vec<usize> = tabs.iter().copied().filter(|&i| i != from).collect();
-                        let to = match &before {
-                            Some(StripTab::View(next)) => {
-                                app.tab_with_key(*next).and_then(|n| others.iter().position(|&i| i == n)).unwrap_or(others.len())
-                            }
-                            Some(StripTab::Group(gid)) => {
-                                others.iter().position(|&i| app.views.get(i).is_some_and(|v| v.group == Some(*gid))).unwrap_or(others.len())
-                            }
-                            Some(StripTab::Combine) | None => others.len(),
-                        };
+                        let to = strip_insert_index(app, entries, &tabs, &moved.keys, moved.to);
                         app.move_tab_in_strip(from, &tabs, to);
                     }
                 }
             }
-            CollectionEvent::Dropped { at: DropAt::Gap { key: Some(_), .. }, payload, .. } => {
+            CollectionEvent::Dropped { at: DropAt::Gap { insert, .. }, payload, .. } => {
                 if let Some(drag) = payload.get::<ListDrag<StripTab>>() {
+                    let tabs = app.tabs_in_window_place(current_window, place);
+                    let base_to = strip_insert_index(app, entries, &tabs, &drag.keys, insert);
+                    let mut offset = 0usize;
                     for document in &drag.keys {
-                        if let StripTab::View(key) = document
-                            && let Some(i) = app.tab_with_key(*key)
-                        {
-                            app.move_tab_to(i, place);
+                        if let StripTab::View(key) = *document {
+                            app.queue_move_tab_to_window(key, current_window, place, base_to.saturating_add(offset));
+                            offset = offset.saturating_add(1);
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    if let Some(torn) = output.torn_off {
+        let desktop_pointer = app.pointer_to_desktop(ui.ctx(), current_window, torn.pointer);
+        if let StripTab::View(key) = torn.grabbed {
+            app.queue_detach_tab(key, desktop_pointer, current_window);
+        } else if let Some(&StripTab::View(key)) = torn.keys.first() {
+            app.queue_detach_tab(key, desktop_pointer, current_window);
         }
     }
 
@@ -402,7 +443,7 @@ fn handle_strip_output(app: &mut PdfCraftApp, ui: &egui::Ui, place: Place, entri
     if let Some(request) = output.menu {
         match request.key {
             StripTab::View(key) => {
-                app.panes.tab_menu = Some((place, key));
+                app.panes.tab_menu = Some((current_window, place, key));
                 app.editing_group = None;
             }
             StripTab::Group(gid) => {
@@ -448,9 +489,9 @@ fn show_group_editor(
     }
 }
 
-fn show_tab_context_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place, response: &egui::Response) {
+fn show_tab_context_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, current_window: crate::TabWindowId, place: Place, response: &egui::Response) {
     // The menu acts on the tab it was asked for, not the active one.
-    let Some(tab) = app.panes.tab_menu.filter(|(menu_place, _)| *menu_place == place).map(|(_, key)| key) else {
+    let Some(tab) = app.panes.tab_menu.filter(|(win, menu_place, _)| *win == current_window && *menu_place == place).map(|(_, _, key)| key) else {
         return;
     };
     let view_idx = app.tab_with_key(tab);
@@ -468,6 +509,9 @@ fn show_tab_context_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place,
             .position(|&i| i == idx)
             .is_some_and(|pos| tabs_in_place[pos + 1..].iter().any(|&i| app.views.get(i).is_some_and(|v| !v.pinned)))
     });
+    let can_detach = app.can_detach_from(current_window);
+    let other_windows: Vec<(crate::TabWindowId, String)> =
+        app.open_window_ids().into_iter().filter(|&w| w != current_window).map(|w| (w, app.window_label(w))).collect();
     let reveal_label = if cfg!(target_os = "macos") { tl!("Reveal in Finder") } else { tl!("Reveal in File Explorer") }.to_string();
     let mut open = true;
     let mut chosen: Option<Action> = None;
@@ -543,6 +587,24 @@ fn show_tab_context_menu(app: &mut PdfCraftApp, ui: &mut egui::Ui, place: Place,
         }
         if MenuItem::new(tl!("Split down").to_string()).show(ui).ran {
             chosen = Some(Action::Split { tab, down: true });
+        }
+        if cfg!(not(target_arch = "wasm32")) {
+            ui.separator();
+            if MenuItem::new(tl!("Move tab to new window").to_string()).enabled(can_detach).show(ui).ran {
+                chosen = Some(Action::MoveToNewWindow(tab));
+            }
+            if !other_windows.is_empty() {
+                Menu::submenu_row_enabled(ui, tl!("Move tab to window").to_string(), true, |ui, _| {
+                    for (win, label) in &other_windows {
+                        if MenuItem::new(label.clone()).show(ui).ran {
+                            chosen = Some(Action::MoveToWindow { tab, window: *win });
+                        }
+                    }
+                });
+                if MenuItem::new(tl!("Merge all windows").to_string()).show(ui).ran {
+                    chosen = Some(Action::MergeAllWindows(current_window));
+                }
+            }
         }
         ui.separator();
         if MenuItem::new(reveal_label.clone()).enabled(CAN_REVEAL && path.is_some()).show(ui).ran

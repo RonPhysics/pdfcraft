@@ -211,6 +211,8 @@ fn enabled(app: &PdfCraftApp, ctx: &egui::Context, command: &CommandRef) -> bool
         "file.open_recent" => index.is_none_or(|i| i < app.recent.len()),
         "file.clear_recent" => !app.recent.is_empty(),
         DOCUMENT => index.is_some_and(|i| i < app.views.len()),
+        menus::MOVE_TAB_TO_NEW_WINDOW => app.active.and_then(|i| app.window_of(i)).is_some_and(|w| app.can_detach_from(w)),
+        menus::MERGE_ALL_WINDOWS => !cfg!(target_arch = "wasm32") && app.window_count() > 1,
         // macOS ⌘W closes the window when no document is open (#869).
         "file.close" if !has_doc && super::mac_shortcuts(ctx) && !cfg!(target_arch = "wasm32") => true,
         "edit.copy" if organize => enabled_id("page.copy"),

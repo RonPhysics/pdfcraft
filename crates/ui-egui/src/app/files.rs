@@ -170,6 +170,7 @@ impl PdfCraftApp {
             ready: None,
             reopen: false,
             target_group: request.target_group,
+            target_window: self.effective_open_window(),
         });
         self.refresh_opening_notice();
         token
@@ -250,6 +251,7 @@ impl PdfCraftApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_pending_open(&mut self, ctx: &egui::Context, pending: PendingOpen, kind: open_worker::ResultKind) {
+        self.set_open_target_window(pending.target_window);
         match kind {
             open_worker::ResultKind::ReadFailed(reason) => {
                 self.notify_fmt("Couldn't read {name}: {e}", &[("name", &pending.name), ("e", &reason)]);
@@ -436,12 +438,22 @@ impl PdfCraftApp {
         } else {
             None
         };
-        let view = DocView::new(id, &doc.info, self.view_defaults, self.highlight_fields); // PLAN: assumed signature (pdf-canvas-w8)
+        let target_window = self.effective_open_window();
+        self.tab_windows.open_target = None;
+        let mut view = DocView::new(id, &doc.info, self.view_defaults, self.highlight_fields); // PLAN: assumed signature (pdf-canvas-w8)
+        view.pane.window = target_window;
+        view.pane.place =
+            if target_window == self.current_window() && self.panes.split.is_some() { self.panes.focus } else { crate::panes::Place::Main };
+        view.pane.placed = true;
+        let view_key = view.pane.key;
         if opens_with.is_some() {
             self.set_right(opens_with);
         }
         self.views.push(view);
         if activate {
+            self.tab_windows.set_active_key(target_window, Some(view_key));
+            self.tab_windows.focused = target_window;
+            self.tab_windows.drawing = target_window;
             self.active = Some(self.views.len() - 1);
         }
         self.apply_initial_view(self.views.len() - 1, &initial);
@@ -917,13 +929,28 @@ impl PdfCraftApp {
     /// Open Recent and the Home view's list share this).
     pub fn open_recent(&mut self, path: &str) {
         if let Some(i) = self.tab_showing(path) {
-            self.active = Some(i);
+            self.focus_existing_tab_without_ctx(i);
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             self.open_path(path);
         }
         #[cfg(target_arch = "wasm32")]
         let _ = path;
+    }
+
+    fn focus_existing_tab_without_ctx(&mut self, index: usize) {
+        let Some((window, key)) = self.views.get(index).map(|v| (v.pane.window, v.pane.key)) else {
+            return;
+        };
+        self.tab_windows.set_active_key(window, Some(key));
+        self.tab_windows.focused = window;
+        self.tab_windows.drawing = window;
+        self.active = Some(index);
+        if window.is_main() {
+            self.tab_windows.raise_main = true;
+        } else if let Some(peer) = self.tab_windows.peer_mut(window) {
+            peer.raise = true;
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -988,7 +1015,7 @@ impl PdfCraftApp {
         // and the tool it was opened for runs on it. One still being opened is left to that.
         if let Some(i) = self.tab_showing(path) {
             self.startup_superseded = true;
-            self.active = Some(i);
+            self.focus_existing_tab_without_ctx(i);
             if let Some((layout, continuous)) = display_override
                 && let Some(view) = self.views.get_mut(i)
             {
@@ -1203,11 +1230,11 @@ impl PdfCraftApp {
         }
         self.remember_view(index);
         let view = self.views.remove(index);
-        let (id, place, group) = (view.id, view.place(), view.group);
+        let (id, window, place, key, group) = (view.id, view.pane.window, view.place(), view.pane.key, view.group);
         if let Some(gid) = group {
             self.cleanup_empty_group(gid);
         }
-        // Another tab showing the same document (split view) keeps it open.
+        // Another tab showing the same document (split view or another window) keeps it open.
         if !self.views.iter().any(|v| v.id == id) {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = self.session.get(id).and_then(|d| d.path.clone()) {
@@ -1221,13 +1248,31 @@ impl PdfCraftApp {
             self.forget_recovery(id);
             self.session.close(id);
         }
+        let replacement = self.pick_replacement_tab(window, place, index);
+        if self.tab_windows.active_key_of(window) == Some(key) {
+            let next_key = replacement.and_then(|i| self.views.get(i)).map(|v| v.pane.key);
+            self.tab_windows.set_active_key(window, next_key);
+        }
         self.active = match self.active {
             _ if self.views.is_empty() => None,
             Some(a) if a > index => Some(a - 1),
             // The tab after it in its strip comes forward (or the last).
-            Some(a) if a == index => self.after_close(place, index),
+            Some(a) if a == index => replacement,
             other => other,
         };
+        if !window.is_main() && self.tabs_in_window(window).is_empty() && self.window_count() > 1 {
+            self.tab_windows.peers.retain(|p| p.id != window);
+            if self.tab_windows.focused == window {
+                let fallback = self.open_window_ids().last().copied().unwrap_or(crate::TabWindowId::MAIN);
+                self.tab_windows.focused = fallback;
+                self.tab_windows.drawing = fallback;
+                self.active = self
+                    .tab_windows
+                    .active_key_of(fallback)
+                    .and_then(|k| self.tab_with_key(k))
+                    .or_else(|| self.tabs_in_window(fallback).first().copied());
+            }
+        }
     }
 
     /// Moves the tab at `from` so it sits at `to` (#1537). The same document stays active
